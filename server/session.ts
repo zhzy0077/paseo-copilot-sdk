@@ -24,14 +24,13 @@ import type {
 } from "@microsoft/copilot-sdk";
 import { CopilotSubagents } from "./subagents.js";
 import { connectSdk } from "./sdk.js";
-import { cloudRepository, cloudSessionId } from "./sessions.js";
 import {
 	AGENT_OPTION,
-	CLOUD_MODE,
 	configuredEndpoint,
 	DEFAULT_MODE,
 	DEFAULT_MODEL,
 	listModels,
+	MODES,
 	readConfig,
 	selectAgent,
 	setMode,
@@ -54,7 +53,6 @@ export class CopilotSessionBridge {
 		(response: ProviderPermissionResponse) => void
 	>();
 	readonly subagents: CopilotSubagents;
-	private cloudId: string | undefined;
 	private defaultModel = DEFAULT_MODEL;
 	private models: ProviderCatalog["models"] = [];
 	private commands = new Set<string>();
@@ -72,7 +70,6 @@ export class CopilotSessionBridge {
 		private readonly emit: (event: ProviderEvent) => void,
 		private readonly makeClient = connectSdk,
 	) {
-		this.cloudId = cloudSessionId(input.persistence);
 		this.subagents = new CopilotSubagents(
 			input.sessionId,
 			input.config.cwd,
@@ -82,9 +79,12 @@ export class CopilotSessionBridge {
 
 	async open(launch: ProviderLaunch) {
 		const { config, sessionId, requestId, persistence, history } = this.input;
-		if (this.cloudId || (!persistence && config.mode === CLOUD_MODE)) {
-			await this.openCloud(launch, this.cloudId);
-			return;
+		const nativeSessionId = persistence?.data;
+		if (
+			persistence &&
+			(persistence.version !== 1 || typeof nativeSessionId !== "string")
+		) {
+			throw new Error("Unrecognized local Copilot SDK session metadata.");
 		}
 		const env = { ...launch.env, ...config.env };
 		const endpoint = configuredEndpoint(env);
@@ -185,13 +185,6 @@ export class CopilotSessionBridge {
 				onRequest: (request) => this.askPermission(request),
 			},
 		};
-		const nativeSessionId = persistence?.data;
-		if (
-			persistence &&
-			(persistence.version !== 1 || typeof nativeSessionId !== "string")
-		) {
-			throw new Error("Unrecognized Copilot SDK session metadata.");
-		}
 		const session =
 			typeof nativeSessionId === "string"
 				? await client.resumeSession(nativeSessionId, options)
@@ -262,116 +255,6 @@ export class CopilotSessionBridge {
 		this.emit({ type: "session.ready", sessionId, requestId });
 	}
 
-	private async openCloud(launch: ProviderLaunch, id?: string) {
-		const { config, sessionId, requestId, persistence, history } = this.input;
-		if (id && persistence?.version !== 1)
-			throw new Error("Unrecognized Copilot cloud session metadata.");
-		if (
-			config.wrap ||
-			config.toolPolicy ||
-			configuredEndpoint({ ...launch.env, ...config.env })
-		) {
-			throw new Error(
-				"A Copilot cloud session cannot use local launch wrappers, tool policy, or inference settings.",
-			);
-		}
-		const repository = id
-			? undefined
-			: await cloudRepository(launch, config.cwd);
-		if (!id && !config.persist)
-			throw new Error("A new Copilot cloud session requires persistence.");
-		const { client } = await this.makeClient(
-			launch,
-			{ ...launch.env, ...config.env },
-			config.cwd,
-		);
-		if (this.closing) {
-			await client.stop();
-			throw new Error("The Copilot session closed during startup.");
-		}
-		this.client = client;
-		await client.start();
-		const buffered: SessionEvent[] = [];
-		let ready = false;
-		const common: CreateSessionOptions = {
-			events: {
-				streaming: true,
-				onEvent: (event) => {
-					if (this.closing) return;
-					if (ready) this.handleEvent(event);
-					else buffered.push(event);
-				},
-			},
-			interaction: {
-				onElicitationRequest: (request) =>
-					handleElicitation(request, (prompt) =>
-						this.requestPermission(prompt),
-					),
-			},
-			permissions: { onRequest: (request) => this.askPermission(request) },
-		};
-		const saved = persistence?.data;
-		const createdThroughPlugin =
-			typeof saved === "object" &&
-			saved !== null &&
-			!Array.isArray(saved) &&
-			saved.createdThroughPlugin === true;
-		const connected =
-			id && !createdThroughPlugin
-				? await client.rpc.sessions.connect({ sessionId: id })
-				: undefined;
-		const session = id
-			? await client.resumeSession(connected?.sessionId ?? id, common)
-			: await client.createSession({ ...common, cloud: { repository } });
-		this.cloudId = id ?? session.sessionId;
-		if (this.closing) {
-			await session.disconnect();
-			throw new Error("The Copilot session closed during startup.");
-		}
-		this.session = session;
-		const capabilities = this.capabilities.filter(
-			(capability) =>
-				capability === "prompt.message" ||
-				capability === "session.persistence" ||
-				capability === "permission",
-		);
-		this.emit({
-			type: "session.opened",
-			sessionId,
-			requestId,
-			cwd: config.cwd,
-			capabilities,
-			restoration: "core",
-			persistence: persistence ?? {
-				version: 1,
-				data: { cloudSessionId: session.sessionId, createdThroughPlugin: true },
-			},
-			title: connected?.metadata.name ?? connected?.metadata.summary,
-		});
-		this.emit({
-			type: "session.config",
-			sessionId,
-			config: {
-				models: [],
-				modes: [{ id: CLOUD_MODE, label: "Cloud" }],
-				mode: CLOUD_MODE,
-				thinkingOptions: [],
-			},
-		});
-		const replayed = new Set<string>();
-		if (history === "replay") {
-			for (const event of await session.getEvents()) {
-				replayed.add(event.id);
-				this.handleEvent(event, true);
-			}
-		}
-		this.emit({ type: "session.ready", sessionId, requestId });
-		for (const event of buffered)
-			if (!replayed.has(event.id)) this.handleEvent(event);
-		buffered.length = 0;
-		ready = true;
-	}
-
 	async prompt(prompt: Prompt) {
 		const session = this.requireSession();
 		const steering = prompt.delivery === "steer";
@@ -413,7 +296,7 @@ export class CopilotSessionBridge {
 		this.stopping = true;
 		try {
 			try {
-				if (!this.cloudId) await session.rpc.queue.clear();
+				await session.rpc.queue.clear();
 			} finally {
 				await session.abort();
 				if (this.active === turn) this.finishTurn("canceled");
@@ -563,6 +446,8 @@ export class CopilotSessionBridge {
 	}
 
 	private assertModeAllowed(mode: string | null | undefined) {
+		if (typeof mode === "string" && !MODES.some((option) => option.id === mode))
+			throw new Error(`Unknown Copilot mode: ${mode}`);
 		if (this.input.config.toolPolicy && mode === "allow-all") {
 			throw new Error("Allow All cannot run with an exact MCP tool policy.");
 		}
@@ -896,9 +781,7 @@ export class CopilotSessionBridge {
 						text: content,
 						clientMessageId: clientTurnId,
 						revertToken:
-							!this.cloudId && !event.agentId && delivery !== "steering"
-								? event.id
-								: undefined,
+							!event.agentId && delivery !== "steering" ? event.id : undefined,
 					},
 					event,
 				);
@@ -1028,7 +911,7 @@ export class CopilotSessionBridge {
 			case "subagent.started":
 			case "subagent.completed":
 			case "subagent.failed":
-				if (!this.cloudId && this.capabilities.includes("session.subsession")) {
+				if (this.capabilities.includes("session.subsession")) {
 					this.subagents.handle(event);
 					if (!replay && event.type === "subagent.started" && !event.agentId) {
 						void this.subagents
@@ -1060,35 +943,15 @@ export class CopilotSessionBridge {
 				};
 				this.publishUsage();
 				break;
-			case "session.info":
-				if (
-					event.data.infoType === "remote" &&
-					event.data.url?.startsWith("https://")
-				) {
-					this.publish(
-						{
-							type: "notification",
-							id: event.id,
-							level: "info",
-							message: `Open in GitHub Copilot: ${event.data.url}`,
-						},
-						event,
-					);
-				}
-				break;
 			case "session.model_change":
 			case "session.mode_changed":
 			case "session.permissions_changed":
 			case "subagent.selected":
 			case "subagent.deselected":
-				if (!this.cloudId && !replay && !event.agentId) this.refreshConfig();
+				if (!replay && !event.agentId) this.refreshConfig();
 				break;
 			case "commands.changed":
-				if (
-					!this.cloudId &&
-					!replay &&
-					this.capabilities.includes("prompt.command")
-				) {
+				if (!replay && this.capabilities.includes("prompt.command")) {
 					void this.readCommands(this.requireSession())
 						.then((commands) => {
 							if (!this.closing)
@@ -1123,14 +986,8 @@ export class CopilotSessionBridge {
 					event,
 				);
 				break;
-			case "session.idle":
-				if (this.cloudId && !replay && !event.agentId)
-					this.finishTurn(
-						this.stopping || event.data.aborted ? "canceled" : "completed",
-					);
-				break;
 			case "assistant.idle":
-				if (!this.cloudId && !replay && !event.agentId)
+				if (!replay && !event.agentId)
 					this.finishTurn(
 						this.stopping || event.data.aborted ? "canceled" : "completed",
 					);
@@ -1174,7 +1031,7 @@ export class CopilotSessionBridge {
 			turnId: this.active?.id,
 			usage: { ...this.context, ...this.turnUsage },
 		});
-		if (!this.cloudId && this.capabilities.includes("session.metrics")) {
+		if (this.capabilities.includes("session.metrics")) {
 			this.emit({
 				type: "session.metrics",
 				sessionId: this.input.sessionId,

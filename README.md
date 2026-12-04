@@ -1,6 +1,6 @@
 # Copilot SDK for Paseo
 
-Adds a **Copilot SDK** provider with mid-turn steering. The plugin maps Paseo's **Steer** action to Microsoft Copilot SDK immediate delivery. If Copilot accepts the message after the running turn ends, Copilot can deliver it in the next turn.
+Adds a **Copilot SDK** provider that runs sessions on the Paseo daemon host. The plugin maps Paseo's **Steer** action to Microsoft Copilot SDK immediate delivery. If Copilot accepts the message after the running turn ends, Copilot can deliver it in the next turn.
 
 ## Install from GitHub
 
@@ -21,14 +21,19 @@ On a host that previously used a local directory installation, remove that plugi
 - Stream replies, reasoning, shell output, and tool progress. Send text, files, and images, steer a running turn, and stop it from Paseo.
 - Use Agent, Plan, and Allow All modes. Paseo shows approval requests, plan reviews, Copilot questions, and structured MCP forms. GitHub policy can restrict which approval modes are available.
 - Select models, supported reasoning efforts, and discovered custom agents in the composer. Change those settings in an existing chat.
-- Use Copilot skills and supported slash commands such as `/compact`. Model-dependent structured output is available on new turns.
-- Resume plugin chats or import local Copilot CLI sessions. In a workspace with a matching GitHub origin, choose **Cloud** when starting an agent or import an existing Copilot cloud session. Rewind the conversation, with captured file changes when the session has file tracking. New persistent plugin chats enable file tracking from the first turn.
+- Use discovered Copilot skills and the `/compact`, `/plan`, `/agent`, and `/model` commands when Copilot exposes them. Model-dependent structured output is available on new turns.
+- Resume plugin chats or import local Copilot CLI sessions. Rewind the conversation, with captured file changes when the session has file tracking. New persistent plugin chats enable file tracking from the first turn.
 - See Copilot subagents and their activity, context-window usage, token totals, and the signed-in account’s available quota in Paseo.
-- Pass the workspace configuration, MCP servers, and appended system prompt through to Copilot. Local sessions can run behind a Paseo launch wrapper and honor exact unattended MCP grants. An exact-grant session uses manual approvals for requests outside those grants.
+- Pass the workspace configuration, MCP servers, and appended system prompt through to Copilot. Sessions can run behind a Paseo launch wrapper and honor exact unattended MCP grants. An exact-grant session uses manual approvals for requests outside those grants.
 
-The plugin uses GitHub Copilot's inference service by default. Local Copilot tools run on the Paseo daemon host. Cloud sessions run on GitHub. To use an OpenAI-compatible endpoint, set `COPILOT_SDK_BASE_URL` and `COPILOT_SDK_MODEL` in the provider environment. Supply `COPILOT_SDK_API_KEY` there if the endpoint requires one. The plugin uses that endpoint for inference while those settings are present.
+The plugin uses GitHub Copilot's inference service by default. To use an OpenAI-compatible endpoint, set `COPILOT_SDK_BASE_URL` and `COPILOT_SDK_MODEL` in the provider environment. Supply `COPILOT_SDK_API_KEY` there if the endpoint requires one.
 
-Paseo owns its chat archive. Copilot SDK exposes conversation rewind and combined conversation-and-files rewind. File-only rewind is unavailable. Cloud creation requires GitHub Copilot cloud-agent access and an organization policy that permits it. Cloud sessions expose messaging, history, and the approvals and forms that Copilot sends to the host. Use a local session for local wrappers, tool policy, or inference settings. Copilot commands that depend on terminal-only result types remain available in the Copilot CLI. The built-in ACP provider and its existing Paseo chats keep their provider ID. Cross-platform operation has not been verified.
+### Provider limits
+
+- File-only rewind is unavailable. Paseo's chat archive works without provider-side archive and unarchive hooks.
+- The plugin uses Paseo's standard timeline rows. It supplies no custom timeline renderer.
+- Commands that require Copilot's terminal interface run in the Copilot CLI. Existing Paseo chats from the built-in ACP provider stay with that provider.
+- Provider settings show the installed runtime version. Update the SDK runtime through the Git-installed Paseo plugin.
 
 ## Development
 

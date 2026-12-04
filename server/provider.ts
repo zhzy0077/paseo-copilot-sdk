@@ -162,7 +162,7 @@ function createConnection(
 				await probe(input, async (client) => ({
 					type: "sessions",
 					requestId: input.requestId,
-					sessions: await listCopilotSessions(client, launch, input),
+					sessions: await listCopilotSessions(client, input),
 				}));
 				return;
 			case "session.open":

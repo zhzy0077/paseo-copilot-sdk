@@ -6,12 +6,11 @@ import type {
 import type { CopilotClient, CopilotSession } from "@microsoft/copilot-sdk";
 
 export const DEFAULT_MODE = "agent";
-export const CLOUD_MODE = "cloud";
 export const DEFAULT_MODEL = "auto";
 export const AGENT_OPTION = "agent";
 export const DEFAULT_AGENT = "";
 
-const MODES = [
+export const MODES = [
 	{ id: DEFAULT_MODE, label: "Agent" },
 	{ id: "plan", label: "Plan" },
 	{ id: "allow-all", label: "Allow All", isUnattended: true },
@@ -83,16 +82,7 @@ export async function catalog(
 	const models = await listModels(client, endpoint);
 	return {
 		models,
-		modes: endpoint
-			? MODES
-			: [
-					...MODES,
-					{
-						id: CLOUD_MODE,
-						label: "Cloud",
-						description: "Start a Copilot agent on GitHub",
-					},
-				],
+		modes: MODES,
 		defaultMode: DEFAULT_MODE,
 		defaultModel:
 			endpoint?.id ??
@@ -163,8 +153,6 @@ export async function readConfig(
 }
 
 export async function setMode(session: CopilotSession, mode: string) {
-	if (!MODES.some((option) => option.id === mode))
-		throw new Error(`Unknown Copilot mode: ${mode}`);
 	const native = mode === "plan" ? "plan" : "interactive";
 	const permissions = mode === "allow-all" ? "allow-all" : "manual";
 	if (permissions === "manual") await setPermissions(session, permissions);
