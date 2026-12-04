@@ -2,30 +2,19 @@
 
 Adds a **Copilot SDK** provider with mid-turn steering. The plugin maps Paseo's **Steer** action to Microsoft Copilot SDK immediate delivery. If Copilot accepts the message after the running turn ends, Copilot can deliver it in the next turn.
 
-## Install on the daemon host
+## Install from GitHub
 
-Requirements: Paseo 0.18.2 or later, Node.js 20.19+ in the 20.x series or Node.js 22.12+, and a GitHub Copilot account signed in on the daemon host. The plugin uses the local Copilot login. It starts the SDK's own runtime rather than using the installed Copilot CLI as the agent transport.
+On each Paseo host, open **Settings → Plugins → Install from source** and paste:
 
-1. Clone this repository and run `npm ci --omit=dev --ignore-scripts` in the checkout.
-2. Set `pluginsEnabled` to `true` in the daemon's `config.json`. Merge the following provider entry into the existing configuration. Use the actual absolute checkout path.
+```text
+https://github.com/zhzy0077/paseo-copilot-sdk
+```
 
-   ```json
-   {
-     "pluginsEnabled": true,
-     "agents": {
-       "providers": {
-         "copilot-sdk": {
-           "command": ["node", "/absolute/path/to/paseo-copilot-sdk/bin/runtime.mjs"]
-         }
-       }
-     }
-   }
-   ```
+Start a **new** agent and choose **Copilot SDK**. Use **Steer** to send a correction during the turn, or **Queue** to send a follow-up after the turn.
 
-3. Run `paseo reload` and `paseo plugin install /absolute/path/to/paseo-copilot-sdk` against that daemon. Check that the plugin is running with `paseo plugin ls`.
-4. Start a **new** agent and select **Copilot SDK**. Use **Steer** to send a correction during the turn, or **Queue** to send a follow-up after the turn.
+The daemon host needs Paseo 0.18.2 or later, Node.js 20.19+ in the 20.x series or Node.js 22.12+, npm on its command path, and a local GitHub Copilot sign-in. Paseo installs the pinned SDK dependencies during plugin installation. The setup command keeps a copy of the platform runtime under `~/.cache/paseo-copilot-sdk/` so it can load after Paseo moves the checkout out of its staging directory. Removing the plugin leaves that cache on the host.
 
-If `node` is missing from the daemon's PATH, use its absolute path in the provider command. The command locates the installed SDK so the SDK can load its platform-specific runtime from the same package installation.
+On a host that previously used a local directory installation, remove that plugin source and any manually configured `agents.providers.copilot-sdk.command` override before switching to the Git URL.
 
 ## Scope
 
@@ -34,5 +23,7 @@ The provider supports model selection when starting a session, streaming text an
 The built-in Copilot provider and its existing ACP chats remain separate. This version does not import ACP chats, expose Copilot Plan mode, or configure a self-hosted model endpoint. Cross-platform installation has not been verified.
 
 ## Development
+
+For a local directory install, run `npm ci` and `node bin/prepare-runtime.mjs` before adding the checkout to Paseo. The preparation command rewrites `server/runtime-command.ts` with a host-local path. Keep that generated path out of commits.
 
 Run `npm ci`, then `npm run typecheck`, `npm run lint`, and `npm test`. The two regression tests cover an accepted steer and a steer delivered after the original turn ends.

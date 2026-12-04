@@ -9,7 +9,8 @@ import {
 	type ProviderRegistration,
 } from "@getpaseo/plugin/server/provider";
 import { CopilotSessionBridge, type OpenSession } from "./session.js";
-import { connectSdk, SDK_COMMAND } from "./sdk.js";
+import { sdkCommand } from "./runtime-command.js";
+import { connectSdk } from "./sdk.js";
 
 const SUPPORTED = [
 	"prompt.message",
@@ -25,13 +26,13 @@ export function createCopilotProvider(): ProviderRegistration {
 		label: "Copilot SDK",
 		description: "GitHub Copilot with mid-turn steering.",
 		docsUrl: "https://github.com/zhzy0077/paseo-copilot-sdk",
-		command: [SDK_COMMAND],
+		command: sdkCommand,
 		catalogRefresh: "on_demand",
 		async status({ launch }) {
 			if (!launch)
 				return {
 					available: false,
-					diagnostic: `Install ${SDK_COMMAND} on the daemon host.`,
+					diagnostic: `Install ${sdkCommand[0]} on the daemon host.`,
 				};
 			return { available: true };
 		},
@@ -39,7 +40,7 @@ export function createCopilotProvider(): ProviderRegistration {
 			if (!versions.includes(1))
 				throw new Error("Paseo provider protocol version 1 is required.");
 			if (!launch)
-				throw new Error(`Install ${SDK_COMMAND} on the daemon host.`);
+				throw new Error(`Install ${sdkCommand[0]} on the daemon host.`);
 			return createConnection(
 				launch,
 				negotiateProviderCapabilities(capabilities, SUPPORTED),

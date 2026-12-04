@@ -3,8 +3,6 @@ import type { ProviderLaunch } from "@getpaseo/plugin/server/provider";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const SDK_COMMAND = "paseo-copilot-sdk-runtime";
-
 export async function connectSdk(
 	launch: ProviderLaunch,
 	environment = launch.env,

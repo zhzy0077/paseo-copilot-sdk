@@ -4,5 +4,9 @@
 	"description": "GitHub Copilot provider with mid-turn steering through the Copilot SDK.",
 	"requirements": {
 		"paseo": ">=0.18.2"
-	}
+	},
+	"build": [
+		["npm", "ci", "--omit=dev", "--ignore-scripts"],
+		["node", "bin/prepare-runtime.mjs"]
+	]
 }
