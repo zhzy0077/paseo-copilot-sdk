@@ -10,7 +10,9 @@ import {
 import { catalog, configuredEndpoint } from "./options.js";
 import { CopilotSessionBridge, type OpenSession } from "./session.js";
 import { sdkCommand } from "./runtime-command.js";
-import { connectSdk } from "./sdk.js";
+import { connectSdk, queryLauncher } from "./sdk.js";
+import type { CopilotClient } from "@microsoft/copilot-sdk";
+import { listCopilotSessions } from "./sessions.js";
 
 const SUPPORTED = [
 	"prompt.message",
@@ -26,7 +28,10 @@ const SUPPORTED = [
 	"session.revert.conversation",
 	"session.revert.both",
 	"session.can_stop_runtime",
+	"session.launch_wrap",
+	"request.cancel",
 	"permission",
+	"permission.tool_policy",
 ] as const;
 
 export function createCopilotProvider(): ProviderRegistration {
@@ -36,6 +41,14 @@ export function createCopilotProvider(): ProviderRegistration {
 		description: "GitHub Copilot with mid-turn steering.",
 		docsUrl: "https://github.com/zhzy0077/paseo-copilot-sdk",
 		command: sdkCommand,
+		launchWrap: true,
+		installation: {
+			async inspect({ launch, signal }) {
+				if (!launch?.resolved) return { status: "not_installed" };
+				const version = await queryLauncher(launch, "--sdk-version", signal);
+				return { status: "installed", version };
+			},
+		},
 		catalogRefresh: "on_demand",
 		async status({ launch }) {
 			if (!launch)
@@ -65,55 +78,57 @@ function createConnection(
 	const listeners = new Set<(event: ProviderEvent) => void>();
 	const sessions = new Map<string, CopilotSessionBridge>();
 	const pending = new Set<Promise<void>>();
+	const probes = new Map<string, AbortController>();
 	let closed = false;
 
 	function emit(event: ProviderEvent) {
 		if (!closed) for (const listener of listeners) listener(event);
 	}
 
-	async function getCatalog(cwd?: string) {
-		const { client } = await connectSdk(launch, launch.env, cwd);
-		try {
-			return await catalog(client, configuredEndpoint(launch.env));
-		} finally {
-			await client.stop();
-		}
-	}
-
-	async function listSessions(
-		input: Extract<ProviderInput, { type: "sessions" }>,
+	async function probe(
+		input: Extract<ProviderInput, { type: "catalog" | "sessions" }>,
+		read: (client: CopilotClient) => Promise<ProviderEvent>,
 	) {
-		const { client } = await connectSdk(launch, launch.env, input.cwd);
+		const controller = new AbortController();
+		probes.set(input.requestId, controller);
+		const { signal } = controller;
+		let client: CopilotClient | undefined;
+		let forced: Promise<void> | undefined;
+		const abort = () => {
+			if (client)
+				forced ??= client.forceStop().catch((error: unknown) => {
+					console.warn(
+						"Copilot SDK could not terminate a canceled probe",
+						error instanceof Error ? error.name : "error",
+					);
+				});
+		};
+		signal.addEventListener("abort", abort, { once: true });
 		try {
-			const sessions = await client.listSessions(
-				input.cwd ? { workingDirectory: input.cwd } : undefined,
+			const connected = await connectSdk(
+				launch,
+				launch.env,
+				input.cwd,
+				undefined,
+				signal,
 			);
-			const query = input.query?.trim().toLowerCase();
-			return sessions
-				.flatMap((session) => {
-					const cwd = session.context?.workingDirectory;
-					if (
-						session.isRemote ||
-						!cwd ||
-						(query &&
-							![cwd, session.summary, session.sessionId].some((value) =>
-								value?.toLowerCase().includes(query),
-							))
-					)
-						return [];
-					return [
-						{
-							persistence: { version: 1, data: session.sessionId },
-							cwd,
-							title: session.summary,
-							updatedAt: session.modifiedTime.toISOString(),
-						},
-					];
-				})
-				.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-				.slice(0, input.limit);
+			client = connected.client;
+			signal.throwIfAborted();
+			const event = await read(client);
+			if (!signal.aborted) emit(event);
+		} catch (error) {
+			if (!signal.aborted) throw error;
 		} finally {
-			await client.stop();
+			signal.removeEventListener("abort", abort);
+			try {
+				if (signal.aborted) {
+					try {
+						await (forced ?? client?.forceStop());
+					} catch {}
+				} else await client?.stop();
+			} finally {
+				probes.delete(input.requestId);
+			}
 		}
 	}
 
@@ -133,19 +148,22 @@ function createConnection(
 
 	async function dispatch(input: ProviderInput) {
 		switch (input.type) {
+			case "request.cancel":
+				probes.get(input.requestId)?.abort();
+				return;
 			case "catalog":
-				emit({
+				await probe(input, async (client) => ({
 					type: "catalog",
 					requestId: input.requestId,
-					catalog: await getCatalog(input.cwd),
-				});
+					catalog: await catalog(client, configuredEndpoint(launch.env)),
+				}));
 				return;
 			case "sessions":
-				emit({
+				await probe(input, async (client) => ({
 					type: "sessions",
 					requestId: input.requestId,
-					sessions: await listSessions(input),
-				});
+					sessions: await listCopilotSessions(client, launch, input),
+				}));
 				return;
 			case "session.open":
 				await open(input);
@@ -236,6 +254,7 @@ function createConnection(
 		},
 		async close() {
 			closed = true;
+			for (const probe of probes.values()) probe.abort();
 			await Promise.allSettled(
 				[...sessions.values()].map((session) => session.close()),
 			);

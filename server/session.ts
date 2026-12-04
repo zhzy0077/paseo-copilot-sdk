@@ -17,11 +17,13 @@ import type {
 	CreateSessionOptions,
 	ExitPlanModeResult,
 	MessageOptions,
+	PermissionRequest,
 	PermissionRequestResult,
 	SessionEvent,
 } from "@microsoft/copilot-sdk";
 import { CopilotSubagents } from "./subagents.js";
 import { connectSdk } from "./sdk.js";
+import { cloudSessionId } from "./sessions.js";
 import {
 	AGENT_OPTION,
 	configuredEndpoint,
@@ -50,6 +52,7 @@ export class CopilotSessionBridge {
 		(response: ProviderPermissionResponse) => void
 	>();
 	readonly subagents: CopilotSubagents;
+	private readonly cloudId: string | undefined;
 	private defaultModel = DEFAULT_MODEL;
 	private models: ProviderCatalog["models"] = [];
 	private commands = new Set<string>();
@@ -67,6 +70,7 @@ export class CopilotSessionBridge {
 		private readonly emit: (event: ProviderEvent) => void,
 		private readonly makeClient = connectSdk,
 	) {
+		this.cloudId = cloudSessionId(input.persistence);
 		this.subagents = new CopilotSubagents(
 			input.sessionId,
 			input.config.cwd,
@@ -76,10 +80,20 @@ export class CopilotSessionBridge {
 
 	async open(launch: ProviderLaunch) {
 		const { config, sessionId, requestId, persistence, history } = this.input;
+		if (this.cloudId) {
+			await this.openCloud(launch, this.cloudId);
+			return;
+		}
 		const env = { ...launch.env, ...config.env };
 		const endpoint = configuredEndpoint(env);
 		this.defaultModel = endpoint?.id ?? DEFAULT_MODEL;
-		const { client, sdkPath } = await this.makeClient(launch, env, config.cwd);
+		this.assertModeAllowed(config.mode);
+		const { client, sdkPath } = await this.makeClient(
+			launch,
+			env,
+			config.cwd,
+			config.wrap,
+		);
 		if (this.closing) {
 			await client.stop();
 			throw new Error("The Copilot session closed during startup.");
@@ -87,7 +101,7 @@ export class CopilotSessionBridge {
 		this.client = client;
 		const options: CreateSessionOptions = {
 			workingDirectory: config.cwd,
-			enableConfigDiscovery: true,
+			enableConfigDiscovery: config.toolPolicy === undefined,
 			events: {
 				streaming: true,
 				includeSubAgentStreamingEvents:
@@ -103,36 +117,13 @@ export class CopilotSessionBridge {
 			github: endpoint ? { capi: { enabled: false } } : undefined,
 			interaction: {
 				onUserInputRequest: async (request) => {
-					const header = "Copilot";
 					const choices = request.choices ?? [];
-					const response = await this.requestPermission({
-						name: "ask_user",
-						kind: "question",
-						title: request.question,
-						input: {
-							questions: [
-								{
-									id: request.requestId ?? randomUUID(),
-									header,
-									question: request.question,
-									options: choices.map((label) => ({ label, description: "" })),
-									multiSelect: false,
-									allowOther: request.allowFreeform !== false,
-									allowEmpty: false,
-								},
-							],
-						},
-					});
-					const answers =
-						response.behavior === "allow"
-							? response.updatedInput?.answers
-							: undefined;
-					const answer =
-						answers && typeof answers === "object" && !Array.isArray(answers)
-							? answers[header]
-							: undefined;
-					if (typeof answer !== "string")
-						throw new Error("The Copilot question was dismissed.");
+					const answer = await this.askQuestion(
+						request.question,
+						choices.map((label) => ({ label, description: "" })),
+						request.allowFreeform !== false,
+						request.requestId,
+					);
 					return { answer, wasFreeform: !choices.includes(answer) };
 				},
 				onExitPlanModeRequest: async (request): Promise<ExitPlanModeResult> => {
@@ -170,9 +161,22 @@ export class CopilotSessionBridge {
 			systemMessage: config.systemPrompt
 				? { mode: "append", content: config.systemPrompt }
 				: undefined,
-			mcp: { servers: { ...config.mcpServers } },
+			mcp: {
+				servers: Object.fromEntries(
+					Object.entries(config.mcpServers).map(
+						([name, { alwaysLoad, ...server }]) => [
+							name,
+							{
+								...server,
+								...(alwaysLoad ? { deferTools: "never" as const } : {}),
+							},
+						],
+					),
+				),
+			},
 			permissions: {
-				onRequest: (request) => this.askPermission(request.kind, request),
+				mode: config.toolPolicy ? "manual" : undefined,
+				onRequest: (request) => this.askPermission(request),
 			},
 		};
 		const nativeSessionId = persistence?.data;
@@ -192,7 +196,7 @@ export class CopilotSessionBridge {
 		}
 		this.session = session;
 		this.models = await listModels(client, endpoint);
-		if (config.mode || !persistence)
+		if (config.mode || !persistence || config.toolPolicy)
 			await setMode(session, config.mode ?? DEFAULT_MODE);
 		const agentOption =
 			config.providerOptions?.[AGENT_OPTION] ?? config.settings[AGENT_OPTION];
@@ -200,6 +204,8 @@ export class CopilotSessionBridge {
 			await selectAgent(session, agentOption);
 
 		const state = await readConfig(session, this.models);
+		if (config.toolPolicy)
+			state.modes = state.modes.filter(({ id }) => id !== "allow-all");
 		const rewind = this.capabilities.includes("session.revert.both")
 			? await session.rpc.history.listRewindPoints()
 			: undefined;
@@ -250,6 +256,69 @@ export class CopilotSessionBridge {
 		this.emit({ type: "session.ready", sessionId, requestId });
 	}
 
+	private async openCloud(launch: ProviderLaunch, id: string) {
+		const { config, sessionId, requestId, persistence, history } = this.input;
+		if (persistence?.version !== 1)
+			throw new Error("Unrecognized Copilot cloud session metadata.");
+		if (
+			config.wrap ||
+			config.toolPolicy ||
+			configuredEndpoint({ ...launch.env, ...config.env })
+		) {
+			throw new Error(
+				"A Copilot cloud session cannot use local launch wrappers, tool policy, or inference settings.",
+			);
+		}
+		const { client } = await this.makeClient(
+			launch,
+			{ ...launch.env, ...config.env },
+			config.cwd,
+		);
+		if (this.closing) {
+			await client.stop();
+			throw new Error("The Copilot session closed during startup.");
+		}
+		this.client = client;
+		await client.start();
+		const connected = await client.rpc.sessions.connect({ sessionId: id });
+		const session = await client.resumeSession(connected.sessionId, {
+			events: { streaming: true },
+			permissions: { onRequest: (request) => this.askPermission(request) },
+		});
+		if (this.closing) {
+			await session.disconnect();
+			throw new Error("The Copilot session closed during startup.");
+		}
+		this.session = session;
+		const capabilities = this.capabilities.filter(
+			(capability) =>
+				capability === "prompt.message" ||
+				capability === "session.persistence" ||
+				capability === "permission",
+		);
+		this.emit({
+			type: "session.opened",
+			sessionId,
+			requestId,
+			cwd: config.cwd,
+			capabilities,
+			restoration: "core",
+			persistence,
+			title: connected.metadata.name ?? connected.metadata.summary,
+		});
+		this.emit({
+			type: "session.config",
+			sessionId,
+			config: { models: [], modes: [], thinkingOptions: [] },
+		});
+		if (history === "replay") {
+			for (const event of await session.getEvents())
+				this.handleEvent(event, true);
+		}
+		this.unsubscribe = session.on((event) => this.handleEvent(event));
+		this.emit({ type: "session.ready", sessionId, requestId });
+	}
+
 	async prompt(prompt: Prompt) {
 		const session = this.requireSession();
 		const steering = prompt.delivery === "steer";
@@ -291,7 +360,7 @@ export class CopilotSessionBridge {
 		this.stopping = true;
 		try {
 			try {
-				await session.rpc.queue.clear();
+				if (!this.cloudId) await session.rpc.queue.clear();
 			} finally {
 				await session.abort();
 				if (this.active === turn) this.finishTurn("canceled");
@@ -304,6 +373,7 @@ export class CopilotSessionBridge {
 
 	async configure(changes: ProviderConfigChanges) {
 		const session = this.requireSession();
+		this.assertModeAllowed(changes.mode);
 		const options = changes.providerOptions ?? changes.settings ?? {};
 		if (Object.keys(options).some((key) => key !== AGENT_OPTION))
 			throw new Error("Unrecognized Copilot option.");
@@ -439,19 +509,81 @@ export class CopilotSessionBridge {
 		return this.session;
 	}
 
+	private assertModeAllowed(mode: string | null | undefined) {
+		if (this.input.config.toolPolicy && mode === "allow-all") {
+			throw new Error("Allow All cannot run with an exact MCP tool policy.");
+		}
+	}
+
 	private async askPermission(
-		name: string,
-		request: unknown,
+		request: PermissionRequest,
 	): Promise<PermissionRequestResult> {
+		const { mcpServers, toolPolicy } = this.input.config;
+		if (
+			!this.stopping &&
+			!this.closing &&
+			request.kind === "mcp" &&
+			Object.hasOwn(mcpServers, request.serverName) &&
+			toolPolicy?.preapproved.some(
+				(grant) =>
+					grant.kind === "mcp" &&
+					grant.server === request.serverName &&
+					grant.tool === request.toolName,
+			)
+		) {
+			return { kind: "approve-once" };
+		}
 		const response = await this.requestPermission({
-			name,
+			name: request.kind,
 			kind: "tool",
-			title: `Copilot requests ${name} permission`,
+			title: `Copilot requests ${request.kind} permission`,
 			input: { request: JSON.stringify(request, null, 2) },
 		});
 		return response.behavior === "allow"
 			? { kind: "approve-once" }
 			: { kind: "reject", feedback: response.message };
+	}
+
+	private async askQuestion(
+		question: string,
+		options: Array<{ label: string; description: string }>,
+		allowOther = false,
+		id: string = randomUUID(),
+	) {
+		const header = "Copilot";
+		const response = await this.requestPermission({
+			name: "ask_user",
+			kind: "question",
+			title: question,
+			input: {
+				questions: [
+					{
+						id,
+						header,
+						question,
+						options,
+						multiSelect: false,
+						allowOther,
+						allowEmpty: false,
+					},
+				],
+			},
+		});
+		const answers =
+			response.behavior === "allow"
+				? response.updatedInput?.answers
+				: undefined;
+		const answer =
+			answers && typeof answers === "object" && !Array.isArray(answers)
+				? answers[header]
+				: undefined;
+		if (
+			typeof answer !== "string" ||
+			(!allowOther && !options.some(({ label }) => label === answer))
+		) {
+			throw new Error("The Copilot question was dismissed.");
+		}
+		return answer;
 	}
 
 	private requestPermission(
@@ -506,10 +638,40 @@ export class CopilotSessionBridge {
 		if (!this.commands.has(input.name))
 			throw new Error(`Copilot command /${input.name} is unavailable.`);
 		const session = this.requireSession();
-		const result = await session.rpc.commands.invoke({
-			name: input.name,
-			input: input.arguments || undefined,
-		});
+		let result =
+			input.name === "compact"
+				? await session.rpc.history
+						.compact({
+							trigger: "manual",
+							customInstructions: input.arguments || undefined,
+						})
+						.then((result) => {
+							if (!result.success)
+								throw new Error("Copilot did not compact this session.");
+							return {
+								kind: "completed" as const,
+								message: `Freed ${result.tokensRemoved.toLocaleString("en-US")} context tokens.`,
+							};
+						})
+				: await session.rpc.commands.invoke({
+						name: input.name,
+						input: input.arguments || undefined,
+					});
+		while (result.kind === "select-subcommand") {
+			if (!result.options.length)
+				throw new Error("Copilot did not offer any command choices.");
+			const answer = await this.askQuestion(
+				result.title,
+				result.options.map((option) => ({
+					label: option.name,
+					description: option.description,
+				})),
+			);
+			result = await session.rpc.commands.invoke({
+				name: result.command.replace(/^\//, ""),
+				input: answer,
+			});
+		}
 		switch (result.kind) {
 			case "agent-prompt":
 				if (result.reservationToken)
@@ -537,10 +699,40 @@ export class CopilotSessionBridge {
 				this.commandNotice(result.text);
 				if (result.runtimeSettingsChanged) await this.publishConfig();
 				break;
-			default:
-				throw new Error(
-					`Use the Copilot CLI to complete the /${input.name} command.`,
+			case "add-timeline-entry":
+				this.commandNotice(
+					result.entry.url
+						? `${result.entry.text}\n${result.entry.url}`
+						: result.entry.text,
 				);
+				if (result.runtimeSettingsChanged) await this.publishConfig();
+				break;
+			case "set-plan-model":
+				this.commandNotice(result.message);
+				if (result.runtimeSettingsChanged) await this.publishConfig();
+				break;
+			case "show-dialog": {
+				const { dialog } = result;
+				if (
+					dialog.modelToEnable ||
+					dialog.scope ||
+					dialog.target ||
+					this.models.length === 0
+				) {
+					throw new Error(
+						`The /${input.name} command targets a terminal-specific Copilot setting.`,
+					);
+				}
+				const model = await this.askQuestion(
+					"Choose a Copilot model",
+					this.models.map((model) => ({
+						label: model.id,
+						description: model.label,
+					})),
+				);
+				await this.configure({ model });
+				break;
+			}
 		}
 		this.emit({
 			type: "session.prompt_result",
@@ -560,6 +752,8 @@ export class CopilotSessionBridge {
 
 	private async publishConfig() {
 		const config = await readConfig(this.requireSession(), this.models);
+		if (this.input.config.toolPolicy)
+			config.modes = config.modes.filter(({ id }) => id !== "allow-all");
 		this.emit({
 			type: "session.config",
 			sessionId: this.input.sessionId,
@@ -736,7 +930,7 @@ export class CopilotSessionBridge {
 			case "subagent.started":
 			case "subagent.completed":
 			case "subagent.failed":
-				if (this.capabilities.includes("session.subsession")) {
+				if (!this.cloudId && this.capabilities.includes("session.subsession")) {
 					this.subagents.handle(event);
 					if (!replay && event.type === "subagent.started" && !event.agentId) {
 						void this.subagents
@@ -773,10 +967,14 @@ export class CopilotSessionBridge {
 			case "session.permissions_changed":
 			case "subagent.selected":
 			case "subagent.deselected":
-				if (!replay && !event.agentId) this.refreshConfig();
+				if (!this.cloudId && !replay && !event.agentId) this.refreshConfig();
 				break;
 			case "commands.changed":
-				if (!replay && this.capabilities.includes("prompt.command")) {
+				if (
+					!this.cloudId &&
+					!replay &&
+					this.capabilities.includes("prompt.command")
+				) {
 					void this.readCommands(this.requireSession())
 						.then((commands) => {
 							if (!this.closing)
@@ -811,8 +1009,14 @@ export class CopilotSessionBridge {
 					event,
 				);
 				break;
+			case "session.idle":
+				if (this.cloudId && !replay && !event.agentId)
+					this.finishTurn(
+						this.stopping || event.data.aborted ? "canceled" : "completed",
+					);
+				break;
 			case "assistant.idle":
-				if (!replay && !event.agentId)
+				if (!this.cloudId && !replay && !event.agentId)
 					this.finishTurn(
 						this.stopping || event.data.aborted ? "canceled" : "completed",
 					);
@@ -856,7 +1060,7 @@ export class CopilotSessionBridge {
 			turnId: this.active?.id,
 			usage: { ...this.context, ...this.turnUsage },
 		});
-		if (this.capabilities.includes("session.metrics")) {
+		if (!this.cloudId && this.capabilities.includes("session.metrics")) {
 			this.emit({
 				type: "session.metrics",
 				sessionId: this.input.sessionId,

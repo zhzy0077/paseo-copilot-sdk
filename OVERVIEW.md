@@ -1,6 +1,6 @@
 # Copilot SDK
 
-Copilot SDK adds a GitHub Copilot provider to Paseo. When you select Steer during a running turn, the provider uses the Microsoft Copilot SDK's immediate delivery mode. It shows Copilot text, reasoning, tools, questions, approvals, and subagent activity in Paseo. It supports Agent, Plan, and Allow All modes, live model and reasoning controls, local Copilot CLI session import, token metrics, and account quota.
+Copilot SDK adds a GitHub Copilot provider to Paseo. When you select Steer during a running turn, the provider uses the Microsoft Copilot SDK's immediate delivery mode. It shows Copilot text, reasoning, tools, questions, approvals, and subagent activity in Paseo. It supports Agent, Plan, and Allow All modes, live model and reasoning controls, local Copilot CLI session import, cloud sessions for the current GitHub repository, token metrics, and account quota.
 
 Set up Node.js and npm and sign in to Copilot on the daemon host. During Git installation, Paseo installs the locked SDK dependencies and caches the native runtime in the daemon user’s home directory. The provider sends workspace prompts and tool context to GitHub Copilot through the authenticated account. Copilot tools run on the daemon host.
 

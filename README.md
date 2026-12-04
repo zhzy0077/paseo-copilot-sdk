@@ -22,13 +22,13 @@ On a host that previously used a local directory installation, remove that plugi
 - Use Agent, Plan, and Allow All modes. Paseo shows approval requests, plan reviews, and Copilot questions. GitHub policy can restrict which approval modes are available.
 - Select models, supported reasoning efforts, and discovered custom agents in the composer. Change those settings in an existing chat.
 - Use Copilot skills and supported slash commands such as `/compact`. Model-dependent structured output is available on new turns.
-- Resume plugin chats or import local Copilot CLI sessions. Rewind the conversation, with captured file changes when the session has file tracking. New persistent plugin chats enable file tracking from the first turn.
+- Resume plugin chats, import local Copilot CLI sessions, or open GitHub Copilot cloud sessions from a workspace whose GitHub origin matches the session repository. Rewind the conversation, with captured file changes when the session has file tracking. New persistent plugin chats enable file tracking from the first turn.
 - See Copilot subagents and their activity, context-window usage, token totals, and the signed-in account’s available quota in Paseo.
-- Pass the workspace configuration, MCP servers, and appended system prompt through to Copilot.
+- Pass the workspace configuration, MCP servers, and appended system prompt through to Copilot. Local sessions can run behind a Paseo launch wrapper and honor exact unattended MCP grants. An exact-grant session uses manual approvals for requests outside those grants.
 
 The plugin uses GitHub Copilot's inference service by default. Tool execution takes place on the daemon host. To use an OpenAI-compatible endpoint, set `COPILOT_SDK_BASE_URL` and `COPILOT_SDK_MODEL` in the provider environment. Supply `COPILOT_SDK_API_KEY` there if the endpoint requires one. The plugin uses that endpoint for inference while those settings are present.
 
-Paseo continues to own its chat archive. File-only rewind, cloud Copilot session import, launch wrappers, and unattended Hub execution that requires exact MCP-tool preapproval are outside this integration. Some Copilot commands require the CLI’s interactive terminal interface. The built-in ACP provider and its existing Paseo chats keep their provider ID. Cross-platform operation has not been verified.
+Paseo owns its chat archive. Copilot SDK exposes conversation rewind and combined conversation-and-files rewind. File-only rewind is unavailable. Cloud sessions run on GitHub and expose messaging, history, and the approvals Copilot sends to the host. Use a local session for local wrappers, tool policy, or inference settings. Copilot commands that depend on terminal-only result types remain available in the Copilot CLI. The built-in ACP provider and its existing Paseo chats keep their provider ID. Cross-platform operation has not been verified.
 
 ## Development
 
