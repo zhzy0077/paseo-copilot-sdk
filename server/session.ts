@@ -1,20 +1,37 @@
 import { randomUUID } from "node:crypto";
 import type {
+	ProviderCatalog,
+	ProviderCommand,
+	ProviderConfigChanges,
 	ProviderEvent,
 	ProviderInput,
 	ProviderLaunch,
+	ProviderPermissionRequest,
 	ProviderPermissionResponse,
 	ProviderTimelineItem,
+	ProviderUsage,
 } from "@getpaseo/plugin/server/provider";
 import type {
 	CopilotClient,
 	CopilotSession,
 	CreateSessionOptions,
+	ExitPlanModeResult,
 	MessageOptions,
 	PermissionRequestResult,
 	SessionEvent,
 } from "@microsoft/copilot-sdk";
+import { CopilotSubagents } from "./subagents.js";
 import { connectSdk } from "./sdk.js";
+import {
+	AGENT_OPTION,
+	configuredEndpoint,
+	DEFAULT_MODE,
+	DEFAULT_MODEL,
+	listModels,
+	readConfig,
+	selectAgent,
+	setMode,
+} from "./options.js";
 
 export type OpenSession = Extract<ProviderInput, { type: "session.open" }>;
 type Prompt = Extract<ProviderInput, { type: "session.prompt" }>["prompt"];
@@ -30,8 +47,17 @@ export class CopilotSessionBridge {
 	private stopping = false;
 	private readonly permissions = new Map<
 		string,
-		(decision: PermissionRequestResult) => void
+		(response: ProviderPermissionResponse) => void
 	>();
+	readonly subagents: CopilotSubagents;
+	private defaultModel = DEFAULT_MODEL;
+	private models: ProviderCatalog["models"] = [];
+	private commands = new Set<string>();
+	private configuring = false;
+	private stateRefresh?: Promise<void>;
+	private context: ProviderUsage = {};
+	private usage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
+	private turnUsage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
 	private readonly texts = new Map<string, string>();
 	private readonly tools = new Map<string, ToolRow>();
 
@@ -40,15 +66,20 @@ export class CopilotSessionBridge {
 		private readonly capabilities: readonly string[],
 		private readonly emit: (event: ProviderEvent) => void,
 		private readonly makeClient = connectSdk,
-	) {}
+	) {
+		this.subagents = new CopilotSubagents(
+			input.sessionId,
+			input.config.cwd,
+			emit,
+		);
+	}
 
 	async open(launch: ProviderLaunch) {
 		const { config, sessionId, requestId, persistence, history } = this.input;
-		const { client, sdkPath } = await this.makeClient(
-			launch,
-			{ ...launch.env, ...config.env },
-			config.cwd,
-		);
+		const env = { ...launch.env, ...config.env };
+		const endpoint = configuredEndpoint(env);
+		this.defaultModel = endpoint?.id ?? DEFAULT_MODEL;
+		const { client, sdkPath } = await this.makeClient(launch, env, config.cwd);
 		if (this.closing) {
 			await client.stop();
 			throw new Error("The Copilot session closed during startup.");
@@ -56,8 +87,86 @@ export class CopilotSessionBridge {
 		this.client = client;
 		const options: CreateSessionOptions = {
 			workingDirectory: config.cwd,
+			enableConfigDiscovery: true,
+			events: {
+				streaming: true,
+				includeSubAgentStreamingEvents:
+					this.capabilities.includes("session.subsession"),
+			},
+			filesystem: {
+				trackFileChanges: persistence ? undefined : config.persist,
+			},
+			inference: {
+				...endpoint?.inference,
+				reasoningEffort: config.thinkingOption,
+			},
+			github: endpoint ? { capi: { enabled: false } } : undefined,
+			interaction: {
+				onUserInputRequest: async (request) => {
+					const header = "Copilot";
+					const choices = request.choices ?? [];
+					const response = await this.requestPermission({
+						name: "ask_user",
+						kind: "question",
+						title: request.question,
+						input: {
+							questions: [
+								{
+									id: request.requestId ?? randomUUID(),
+									header,
+									question: request.question,
+									options: choices.map((label) => ({ label, description: "" })),
+									multiSelect: false,
+									allowOther: request.allowFreeform !== false,
+									allowEmpty: false,
+								},
+							],
+						},
+					});
+					const answers =
+						response.behavior === "allow"
+							? response.updatedInput?.answers
+							: undefined;
+					const answer =
+						answers && typeof answers === "object" && !Array.isArray(answers)
+							? answers[header]
+							: undefined;
+					if (typeof answer !== "string")
+						throw new Error("The Copilot question was dismissed.");
+					return { answer, wasFreeform: !choices.includes(answer) };
+				},
+				onExitPlanModeRequest: async (request): Promise<ExitPlanModeResult> => {
+					const answer = await this.requestPermission({
+						name: "exit_plan_mode",
+						kind: "plan",
+						title: "Review Copilot’s plan",
+						description: request.summary,
+						detail: {
+							type: "plan",
+							text: request.planContent ?? request.summary,
+						},
+						actions: [
+							{
+								id: "implement",
+								label: "Implement plan",
+								behavior: "allow",
+								intent: "implement",
+							},
+							{
+								id: "keep-planning",
+								label: "Keep planning",
+								behavior: "deny",
+								intent: "dismiss",
+							},
+						],
+					});
+					return answer.behavior === "allow"
+						? { approved: true }
+						: { approved: false, feedback: answer.message };
+				},
+			},
 			extensions: { sdkPath },
-			model: config.model,
+			model: config.model ?? endpoint?.id,
 			systemMessage: config.systemPrompt
 				? { mode: "append", content: config.systemPrompt }
 				: undefined,
@@ -82,6 +191,19 @@ export class CopilotSessionBridge {
 			throw new Error("The Copilot session closed during startup.");
 		}
 		this.session = session;
+		this.models = await listModels(client, endpoint);
+		if (config.mode || !persistence)
+			await setMode(session, config.mode ?? DEFAULT_MODE);
+		const agentOption =
+			config.providerOptions?.[AGENT_OPTION] ?? config.settings[AGENT_OPTION];
+		if (typeof agentOption === "string")
+			await selectAgent(session, agentOption);
+
+		const state = await readConfig(session, this.models);
+		const rewind = this.capabilities.includes("session.revert.both")
+			? await session.rpc.history.listRewindPoints()
+			: undefined;
+		const commands = await this.readCommands(session);
 
 		const replay =
 			history === "replay" && persistence ? await session.getEvents() : [];
@@ -90,24 +212,38 @@ export class CopilotSessionBridge {
 			sessionId,
 			requestId,
 			cwd: config.cwd,
-			capabilities: this.capabilities,
+			capabilities: rewind?.fileChangeTrackingEnabled
+				? this.capabilities
+				: this.capabilities.filter(
+						(capability) => capability !== "session.revert.both",
+					),
 			restoration: "core",
 			...(this.capabilities.includes("session.persistence") && config.persist
 				? { persistence: { version: 1, data: session.sessionId } }
 				: {}),
 		});
-		this.emit({
-			type: "session.config",
-			sessionId,
-			config: {
-				model: config.model ?? "auto",
-				mode: "agent",
-				models: [],
-				modes: [{ id: "agent", label: "Agent" }],
-				thinkingOptions: [],
-			},
-		});
+		this.emit({ type: "session.config", sessionId, config: state });
+		if (this.capabilities.includes("prompt.command")) {
+			this.emit({ type: "session.commands", sessionId, commands });
+		}
+
 		for (const event of replay) this.handleEvent(event, true);
+		if (persistence && this.capabilities.includes("session.metrics")) {
+			try {
+				const { modelMetrics } = await session.rpc.usage.getMetrics();
+				for (const metric of Object.values(modelMetrics)) {
+					if (!metric) continue;
+					this.usage.inputTokens += metric.usage.inputTokens;
+					this.usage.cachedInputTokens += metric.usage.cacheReadTokens;
+					this.usage.outputTokens += metric.usage.outputTokens;
+				}
+				this.publishUsage();
+			} catch (error) {
+				this.commandNotice(
+					`Could not restore Copilot token totals: ${String(error)}`,
+				);
+			}
+		}
 		this.texts.clear();
 		this.tools.clear();
 		this.unsubscribe = session.on((event) => this.handleEvent(event));
@@ -124,7 +260,11 @@ export class CopilotSessionBridge {
 		if (!steering && (original || this.stopping)) {
 			throw new Error("The previous Copilot turn has not settled.");
 		}
-		const message = toMessageOptions(prompt);
+		const message =
+			prompt.input.type === "command"
+				? await this.invokeCommand(prompt.clientMessageId, prompt.input)
+				: toMessageOptions(prompt);
+		if (!message) return;
 		const turn = original ?? this.startTurn(prompt.clientMessageId);
 		try {
 			await session.send(message);
@@ -150,26 +290,139 @@ export class CopilotSessionBridge {
 		if (!turn) return;
 		this.stopping = true;
 		try {
-			await session.abort();
-			if (this.active === turn) this.finishTurn("canceled");
+			try {
+				await session.rpc.queue.clear();
+			} finally {
+				await session.abort();
+				if (this.active === turn) this.finishTurn("canceled");
+			}
 		} finally {
 			this.denyPendingPermissions();
 			this.stopping = false;
 		}
 	}
 
-	answer(id: string, response: ProviderPermissionResponse) {
-		this.resolvePermission(
-			id,
-			response.behavior === "allow"
-				? { kind: "approve-once" }
-				: { kind: "reject", feedback: response.message },
+	async configure(changes: ProviderConfigChanges) {
+		const session = this.requireSession();
+		const options = changes.providerOptions ?? changes.settings ?? {};
+		if (Object.keys(options).some((key) => key !== AGENT_OPTION))
+			throw new Error("Unrecognized Copilot option.");
+		const agent = options[AGENT_OPTION];
+		if (agent !== undefined && agent !== null && typeof agent !== "string") {
+			throw new Error("Choose a Copilot agent by name.");
+		}
+		await this.stateRefresh;
+		this.configuring = true;
+		try {
+			if (changes.model !== undefined || changes.thinkingOption !== undefined) {
+				const current = await readConfig(session, this.models);
+				const model =
+					changes.model === undefined
+						? (current.model ?? this.defaultModel)
+						: (changes.model ?? this.defaultModel);
+				const effort =
+					changes.thinkingOption ??
+					(changes.thinkingOption === null
+						? this.models.find(({ id }) => id === model)
+								?.defaultThinkingOptionId
+						: undefined);
+				if (changes.model === undefined && effort) {
+					await session.rpc.model.setReasoningEffort({
+						reasoningEffort: effort,
+					});
+				} else {
+					await session.setModel(
+						model,
+						effort ? { reasoningEffort: effort } : undefined,
+					);
+				}
+			}
+			if (changes.mode !== undefined)
+				await setMode(session, changes.mode ?? DEFAULT_MODE);
+			if (agent !== undefined) await selectAgent(session, agent);
+		} finally {
+			try {
+				await this.publishConfig();
+			} finally {
+				this.configuring = false;
+			}
+		}
+	}
+
+	async rewind(token: unknown, scope: "conversation" | "both" | "files") {
+		if (typeof token !== "string" || scope === "files")
+			throw new Error("Unsupported Copilot rewind point or scope.");
+		const session = this.requireSession();
+		const available = await session.rpc.history.listRewindPoints();
+		if (!available.points.some((point) => point.eventId === token)) {
+			throw new Error(
+				available.unavailableReason ??
+					"Copilot can no longer rewind to this message.",
+			);
+		}
+		if (scope === "both" && !available.fileChangeTrackingEnabled) {
+			throw new Error("This Copilot session has no file-change snapshots.");
+		}
+		const result = await session.rpc.history.rewind({
+			eventId: token,
+			mode: scope === "both" ? "conversation-and-files" : "conversation",
+		});
+		if (
+			result.outcome === "checkpoint-cleanup-failed" ||
+			result.outcome === "snapshot-prune-failed"
+		) {
+			this.commandNotice(
+				result.error ??
+					"Copilot rewound the session but could not remove old snapshots.",
+			);
+			return;
+		}
+		if (result.outcome !== "success")
+			throw new Error(
+				result.error ?? `Copilot rewind failed: ${result.outcome}`,
+			);
+	}
+
+	async canStopRuntime() {
+		if (
+			this.active ||
+			this.stopping ||
+			this.configuring ||
+			this.permissions.size
+		)
+			return false;
+		const { rpc } = this.requireSession();
+		const [{ tasks }, queue] = await Promise.all([
+			rpc.tasks.list(),
+			rpc.queue.pendingItems(),
+		]);
+		return (
+			!queue.items.length &&
+			!queue.steeringMessages.length &&
+			!tasks.some((task) => task.status === "running" || task.status === "idle")
 		);
+	}
+
+	stopSubagent(id: string) {
+		return this.subagents.stop(this.requireSession(), id);
+	}
+
+	answer(id: string, response: ProviderPermissionResponse) {
+		const resolve = this.permissions.get(id);
+		if (!resolve) return;
+		this.permissions.delete(id);
+		resolve(response);
+		this.emit({
+			type: "session.permission_resolved",
+			sessionId: this.input.sessionId,
+			permissionId: id,
+		});
 	}
 
 	close(): Promise<void> {
 		this.closing ??= Promise.resolve().then(async () => {
 			this.unsubscribe?.();
+			this.subagents.close();
 			this.denyPendingPermissions();
 			try {
 				await this.session?.disconnect();
@@ -186,16 +439,30 @@ export class CopilotSessionBridge {
 		return this.session;
 	}
 
-	private askPermission(
+	private async askPermission(
 		name: string,
 		request: unknown,
 	): Promise<PermissionRequestResult> {
+		const response = await this.requestPermission({
+			name,
+			kind: "tool",
+			title: `Copilot requests ${name} permission`,
+			input: { request: JSON.stringify(request, null, 2) },
+		});
+		return response.behavior === "allow"
+			? { kind: "approve-once" }
+			: { kind: "reject", feedback: response.message };
+	}
+
+	private requestPermission(
+		request: Omit<ProviderPermissionRequest, "id">,
+	): Promise<ProviderPermissionResponse> {
 		if (
 			this.closing ||
 			this.stopping ||
 			!this.capabilities.includes("permission")
 		) {
-			return Promise.resolve({ kind: "reject" });
+			return Promise.resolve({ behavior: "deny" });
 		}
 		const id = randomUUID();
 		return new Promise((resolve) => {
@@ -203,37 +470,121 @@ export class CopilotSessionBridge {
 			this.emit({
 				type: "session.permission",
 				sessionId: this.input.sessionId,
-				request: {
-					id,
-					name,
-					kind: "tool",
-					title: `Copilot requests ${name} permission`,
-					input: { request: JSON.stringify(request, null, 2) },
-				},
+				request: { id, ...request },
 			});
-		});
-	}
-
-	private resolvePermission(id: string, result: PermissionRequestResult) {
-		const resolve = this.permissions.get(id);
-		if (!resolve) return;
-		this.permissions.delete(id);
-		resolve(result);
-		this.emit({
-			type: "session.permission_resolved",
-			sessionId: this.input.sessionId,
-			permissionId: id,
 		});
 	}
 
 	private denyPendingPermissions() {
 		for (const id of this.permissions.keys())
-			this.resolvePermission(id, { kind: "reject" });
+			this.answer(id, { behavior: "deny" });
+	}
+
+	private async readCommands(
+		session: CopilotSession,
+	): Promise<ProviderCommand[]> {
+		if (!this.capabilities.includes("prompt.command")) return [];
+		const { commands } = await session.rpc.commands.list();
+		const supported = commands.filter(
+			(command) =>
+				command.kind === "skill" ||
+				["compact", "plan", "agent", "model"].includes(command.name),
+		);
+		this.commands = new Set(supported.map(({ name }) => name));
+		return supported.map((command) => ({
+			name: command.name,
+			description: command.description,
+			argumentHint: command.input?.hint,
+			kind: command.kind === "skill" ? "skill" : "command",
+		}));
+	}
+
+	private async invokeCommand(
+		clientMessageId: string,
+		input: Extract<Prompt["input"], { type: "command" }>,
+	): Promise<MessageOptions | undefined> {
+		if (!this.commands.has(input.name))
+			throw new Error(`Copilot command /${input.name} is unavailable.`);
+		const session = this.requireSession();
+		const result = await session.rpc.commands.invoke({
+			name: input.name,
+			input: input.arguments || undefined,
+		});
+		switch (result.kind) {
+			case "agent-prompt":
+				if (result.reservationToken)
+					throw new Error(
+						"This Copilot command requires its native terminal interface.",
+					);
+				return {
+					prompt: result.prompt,
+					displayPrompt: result.displayPrompt,
+					agentMode: result.mode,
+					clientTurnId: clientMessageId,
+				};
+			case "set-model":
+				await this.configure({
+					model: result.model,
+					thinkingOption: result.reasoningEffort,
+				});
+				if (result.warning) this.commandNotice(result.warning);
+				break;
+			case "completed":
+				if (result.message) this.commandNotice(result.message);
+				await this.publishConfig();
+				break;
+			case "text":
+				this.commandNotice(result.text);
+				if (result.runtimeSettingsChanged) await this.publishConfig();
+				break;
+			default:
+				throw new Error(
+					`Use the Copilot CLI to complete the /${input.name} command.`,
+				);
+		}
+		this.emit({
+			type: "session.prompt_result",
+			sessionId: this.input.sessionId,
+			clientMessageId,
+			result: { type: "completed" },
+		});
+	}
+
+	private commandNotice(message: string) {
+		this.emit({
+			type: "timeline.item",
+			sessionId: this.input.sessionId,
+			item: { type: "notification", id: randomUUID(), level: "info", message },
+		});
+	}
+
+	private async publishConfig() {
+		const config = await readConfig(this.requireSession(), this.models);
+		this.emit({
+			type: "session.config",
+			sessionId: this.input.sessionId,
+			config,
+		});
+	}
+
+	private refreshConfig() {
+		if (this.configuring || this.stateRefresh || this.closing) return;
+		this.stateRefresh = this.publishConfig()
+			.catch((error: unknown) => {
+				if (!this.closing)
+					this.commandNotice(
+						`Could not refresh Copilot controls: ${String(error)}`,
+					);
+			})
+			.finally(() => {
+				this.stateRefresh = undefined;
+			});
 	}
 
 	private startTurn(clientMessageId: string) {
 		const turn = { id: randomUUID(), clientMessageId };
 		this.active = turn;
+		this.turnUsage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
 		this.emit({
 			type: "session.turn",
 			sessionId: this.input.sessionId,
@@ -248,13 +599,14 @@ export class CopilotSessionBridge {
 		const { id } = this.active;
 		this.active = undefined;
 		this.denyPendingPermissions();
-		this.texts.clear();
-		this.tools.clear();
 		this.emit({
 			type: "session.turn",
 			sessionId: this.input.sessionId,
 			turnId: id,
 			state,
+			...(state === "completed"
+				? { metrics: this.tokenMetrics(this.turnUsage) }
+				: {}),
 			...(cause === undefined
 				? {}
 				: {
@@ -266,9 +618,11 @@ export class CopilotSessionBridge {
 	}
 
 	private publish(item: ProviderTimelineItem, event: SessionEvent) {
+		const sessionId = this.subagents.route(event.agentId);
+		if (!sessionId) return;
 		this.emit({
 			type: "timeline.item",
-			sessionId: this.input.sessionId,
+			sessionId,
 			item,
 			timestamp: event.timestamp,
 		});
@@ -294,6 +648,8 @@ export class CopilotSessionBridge {
 						id: messageId ?? event.id,
 						text: content,
 						clientMessageId: clientTurnId,
+						revertToken:
+							!event.agentId && delivery !== "steering" ? event.id : undefined,
 					},
 					event,
 				);
@@ -377,11 +733,92 @@ export class CopilotSessionBridge {
 				);
 				break;
 			}
-			case "session.idle":
-				if (!replay) this.finishTurn(this.stopping ? "canceled" : "completed");
+			case "subagent.started":
+			case "subagent.completed":
+			case "subagent.failed":
+				if (this.capabilities.includes("session.subsession")) {
+					this.subagents.handle(event);
+					if (!replay && event.type === "subagent.started" && !event.agentId) {
+						void this.subagents
+							.bindTasks(this.requireSession())
+							.catch(() => {});
+					}
+				}
+				break;
+			case "assistant.usage": {
+				if (replay) break;
+				const {
+					inputTokens = 0,
+					cacheReadTokens = 0,
+					outputTokens = 0,
+				} = event.data;
+				for (const usage of [this.usage, this.turnUsage]) {
+					usage.inputTokens += inputTokens;
+					usage.cachedInputTokens += cacheReadTokens;
+					usage.outputTokens += outputTokens;
+				}
+				this.publishUsage();
+				break;
+			}
+			case "session.usage_info":
+				if (event.agentId) break;
+				this.context = {
+					contextWindowUsedTokens: event.data.currentTokens,
+					contextWindowMaxTokens: event.data.tokenLimit,
+				};
+				this.publishUsage();
+				break;
+			case "session.model_change":
+			case "session.mode_changed":
+			case "session.permissions_changed":
+			case "subagent.selected":
+			case "subagent.deselected":
+				if (!replay && !event.agentId) this.refreshConfig();
+				break;
+			case "commands.changed":
+				if (!replay && this.capabilities.includes("prompt.command")) {
+					void this.readCommands(this.requireSession())
+						.then((commands) => {
+							if (!this.closing)
+								this.emit({
+									type: "session.commands",
+									sessionId: this.input.sessionId,
+									commands,
+								});
+						})
+						.catch(() => {});
+				}
+				break;
+			case "session.compaction_start":
+				this.publish(
+					{
+						type: "compaction",
+						id: event.data.compactionAttemptId ?? event.id,
+						status: "loading",
+						preTokens: event.data.currentTokens,
+					},
+					event,
+				);
+				break;
+			case "session.compaction_complete":
+				this.publish(
+					{
+						type: "compaction",
+						id: event.data.compactionAttemptId ?? event.id,
+						status: "completed",
+						trigger: event.data.trigger === "manual" ? "manual" : undefined,
+					},
+					event,
+				);
+				break;
+			case "assistant.idle":
+				if (!replay && !event.agentId)
+					this.finishTurn(
+						this.stopping || event.data.aborted ? "canceled" : "completed",
+					);
 				break;
 			case "session.error":
-				if (!replay && this.active)
+				if (!replay && !event.agentId && this.active)
 					this.finishTurn(
 						this.stopping ? "canceled" : "failed",
 						event.data.message,
@@ -394,15 +831,53 @@ export class CopilotSessionBridge {
 				break;
 		}
 	}
+
+	private tokenMetrics(usage: typeof this.usage) {
+		return [
+			{
+				label: "Input tokens",
+				value: usage.inputTokens.toLocaleString("en-US"),
+			},
+			{
+				label: "Output tokens",
+				value: usage.outputTokens.toLocaleString("en-US"),
+			},
+			{
+				label: "Cached input tokens",
+				value: usage.cachedInputTokens.toLocaleString("en-US"),
+			},
+		];
+	}
+
+	private publishUsage() {
+		this.emit({
+			type: "session.usage",
+			sessionId: this.input.sessionId,
+			turnId: this.active?.id,
+			usage: { ...this.context, ...this.turnUsage },
+		});
+		if (this.capabilities.includes("session.metrics")) {
+			this.emit({
+				type: "session.metrics",
+				sessionId: this.input.sessionId,
+				metrics: this.tokenMetrics(this.usage),
+			});
+		}
+	}
 }
 
 function toMessageOptions(prompt: Prompt): MessageOptions {
 	if (prompt.input.type !== "message")
-		throw new Error("Copilot SDK does not expose Paseo slash commands.");
-	if (prompt.delivery === "steer" && prompt.outputSchema) {
-		throw new Error(
-			"Copilot SDK cannot apply a new response schema while steering.",
-		);
+		throw new Error("Expected a Copilot message.");
+	const schema = prompt.outputSchema;
+	if (
+		schema !== undefined &&
+		(prompt.delivery === "steer" ||
+			!schema ||
+			typeof schema !== "object" ||
+			Array.isArray(schema))
+	) {
+		throw new Error("Copilot requires a JSON Schema object on a new turn.");
 	}
 	const texts: string[] = [];
 	const attachments: NonNullable<MessageOptions["attachments"]> = [];
@@ -434,6 +909,6 @@ function toMessageOptions(prompt: Prompt): MessageOptions {
 		attachments,
 		clientTurnId: prompt.clientMessageId,
 		mode: prompt.delivery === "steer" ? "immediate" : "enqueue",
-		responseSchema: prompt.outputSchema as MessageOptions["responseSchema"],
+		responseSchema: schema,
 	};
 }

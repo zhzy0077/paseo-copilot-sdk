@@ -19,6 +19,18 @@ async function setup() {
 	const sent: MessageOptions[] = [];
 	let receive = (_event: SessionEvent) => {};
 	const nativeSession = {
+		rpc: {
+			model: { getCurrent: async () => ({ modelId: "auto" }) },
+			mode: { get: async () => "interactive" },
+			permissions: {
+				getMode: async () => ({ mode: "manual" }),
+				getCapabilities: async () => ({ bypassPermissions: true }),
+			},
+			agent: {
+				list: async () => ({ agents: [] }),
+				getCurrent: async () => ({ agent: null }),
+			},
+		},
 		sessionId: "native-id",
 		on(handler: typeof receive) {
 			receive = handler;
@@ -30,6 +42,9 @@ async function setup() {
 		},
 	};
 	const client = {
+		async listModels() {
+			return [];
+		},
 		async createSession() {
 			return nativeSession;
 		},
@@ -86,7 +101,7 @@ function userMessage(
 
 function idle(): SessionEvent {
 	return {
-		type: "session.idle",
+		type: "assistant.idle",
 		id: "idle",
 		timestamp: new Date().toISOString(),
 		data: {},

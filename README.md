@@ -16,11 +16,19 @@ The daemon host needs Paseo 0.18.2 or later, Node.js 20.19+ in the 20.x series o
 
 On a host that previously used a local directory installation, remove that plugin source and any manually configured `agents.providers.copilot-sdk.command` override before switching to the Git URL.
 
-## Scope
+## Provider features
 
-The provider supports model selection when starting a session, streaming text and reasoning, tool-call output and approvals, stopping a turn, and reopening sessions created by the plugin. Paseo passes the workspace, configured MCP servers, and appended system prompt to the Copilot SDK. The plugin uses GitHub Copilot's inference service with the signed-in account. Tool execution takes place on the daemon host.
+- Stream replies, reasoning, and tool activity. Send text, files, and images, steer a running turn, and stop it from Paseo.
+- Use Agent, Plan, and Allow All modes. Paseo shows approval requests, plan reviews, and Copilot questions. GitHub policy can restrict which approval modes are available.
+- Select models, supported reasoning efforts, and discovered custom agents in the composer. Change those settings in an existing chat.
+- Use Copilot skills and supported slash commands such as `/compact`. Model-dependent structured output is available on new turns.
+- Resume plugin chats or import local Copilot CLI sessions. Rewind the conversation, with captured file changes when the session has file tracking. New persistent plugin chats enable file tracking from the first turn.
+- See Copilot subagents and their activity, context-window usage, token totals, and the signed-in account’s available quota in Paseo.
+- Pass the workspace configuration, MCP servers, and appended system prompt through to Copilot.
 
-The built-in Copilot provider and its existing ACP chats remain separate. This version does not import ACP chats, expose Copilot Plan mode, or configure a self-hosted model endpoint. Cross-platform installation has not been verified.
+The plugin uses GitHub Copilot's inference service by default. Tool execution takes place on the daemon host. To use an OpenAI-compatible endpoint, set `COPILOT_SDK_BASE_URL` and `COPILOT_SDK_MODEL` in the provider environment. Supply `COPILOT_SDK_API_KEY` there if the endpoint requires one. The plugin uses that endpoint for inference while those settings are present.
+
+Paseo continues to own its chat archive. File-only rewind, cloud Copilot session import, launch wrappers, and unattended Hub execution that requires exact MCP-tool preapproval are outside this integration. Some Copilot commands require the CLI’s interactive terminal interface. The built-in ACP provider and its existing Paseo chats keep their provider ID. Cross-platform operation has not been verified.
 
 ## Development
 

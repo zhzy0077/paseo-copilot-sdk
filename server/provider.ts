@@ -1,22 +1,31 @@
 import {
 	negotiateProviderCapabilities,
 	requireProviderCapabilities,
-	type ProviderCatalog,
 	type ProviderConnection,
 	type ProviderEvent,
 	type ProviderInput,
 	type ProviderLaunch,
 	type ProviderRegistration,
 } from "@getpaseo/plugin/server/provider";
+import { catalog, configuredEndpoint } from "./options.js";
 import { CopilotSessionBridge, type OpenSession } from "./session.js";
 import { sdkCommand } from "./runtime-command.js";
 import { connectSdk } from "./sdk.js";
 
 const SUPPORTED = [
 	"prompt.message",
+	"prompt.command",
+	"prompt.output_schema",
 	"prompt.image",
 	"prompt.steer",
 	"session.persistence",
+	"session.configure",
+	"session.list",
+	"session.metrics",
+	"session.subsession",
+	"session.revert.conversation",
+	"session.revert.both",
+	"session.can_stop_runtime",
 	"permission",
 ] as const;
 
@@ -62,21 +71,47 @@ function createConnection(
 		if (!closed) for (const listener of listeners) listener(event);
 	}
 
-	async function catalog(cwd?: string): Promise<ProviderCatalog> {
+	async function getCatalog(cwd?: string) {
 		const { client } = await connectSdk(launch, launch.env, cwd);
 		try {
-			const auth = await client.getAuthStatus();
-			if (!auth.isAuthenticated)
-				throw new Error("Sign in to GitHub Copilot on the Paseo daemon host.");
-			const models = await client.listModels();
-			return {
-				models: models.map(({ id, name }) => ({ id, label: name })),
-				modes: [{ id: "agent", label: "Agent" }],
-				defaultMode: "agent",
-				...(models.some(({ id }) => id === "auto")
-					? { defaultModel: "auto" }
-					: {}),
-			};
+			return await catalog(client, configuredEndpoint(launch.env));
+		} finally {
+			await client.stop();
+		}
+	}
+
+	async function listSessions(
+		input: Extract<ProviderInput, { type: "sessions" }>,
+	) {
+		const { client } = await connectSdk(launch, launch.env, input.cwd);
+		try {
+			const sessions = await client.listSessions(
+				input.cwd ? { workingDirectory: input.cwd } : undefined,
+			);
+			const query = input.query?.trim().toLowerCase();
+			return sessions
+				.flatMap((session) => {
+					const cwd = session.context?.workingDirectory;
+					if (
+						session.isRemote ||
+						!cwd ||
+						(query &&
+							![cwd, session.summary, session.sessionId].some((value) =>
+								value?.toLowerCase().includes(query),
+							))
+					)
+						return [];
+					return [
+						{
+							persistence: { version: 1, data: session.sessionId },
+							cwd,
+							title: session.summary,
+							updatedAt: session.modifiedTime.toISOString(),
+						},
+					];
+				})
+				.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+				.slice(0, input.limit);
 		} finally {
 			await client.stop();
 		}
@@ -102,7 +137,14 @@ function createConnection(
 				emit({
 					type: "catalog",
 					requestId: input.requestId,
-					catalog: await catalog(input.cwd),
+					catalog: await getCatalog(input.cwd),
+				});
+				return;
+			case "sessions":
+				emit({
+					type: "sessions",
+					requestId: input.requestId,
+					sessions: await listSessions(input),
 				});
 				return;
 			case "session.open":
@@ -111,13 +153,39 @@ function createConnection(
 			case "session.prompt":
 			case "session.permission":
 			case "session.interrupt":
+			case "session.configure":
+			case "session.revert":
+			case "session.can_stop_runtime":
 			case "session.close": {
 				const session = sessions.get(input.sessionId);
+				if (!session && input.type === "session.interrupt") {
+					const owner = [...sessions.values()].find((parent) =>
+						parent.subagents.has(input.sessionId),
+					);
+					if (owner) {
+						await owner.stopSubagent(input.sessionId);
+						emit({ type: "request.completed", requestId: input.requestId });
+						return;
+					}
+				}
 				if (!session) throw new Error("The Copilot session is closed.");
 				if (input.type === "session.prompt") await session.prompt(input.prompt);
 				if (input.type === "session.permission")
 					session.answer(input.permissionId, input.response);
 				if (input.type === "session.interrupt") await session.interrupt();
+				if (input.type === "session.configure")
+					await session.configure(input.changes);
+				if (input.type === "session.revert")
+					await session.rewind(input.token, input.scope);
+				if (input.type === "session.can_stop_runtime") {
+					emit({
+						type: "session.can_stop_runtime",
+						requestId: input.requestId,
+						sessionId: input.sessionId,
+						canStop: await session.canStopRuntime(),
+					});
+					return;
+				}
 				if (input.type === "session.close") {
 					await session.close();
 					sessions.delete(input.sessionId);
