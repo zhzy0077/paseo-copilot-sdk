@@ -1,0 +1,8 @@
+{
+	"id": "paseo-copilot-sdk",
+	"name": "Copilot SDK",
+	"description": "GitHub Copilot provider with mid-turn steering through the Copilot SDK.",
+	"requirements": {
+		"paseo": ">=0.18.2"
+	}
+}
