@@ -32,6 +32,7 @@ The plugin uses GitHub Copilot's inference service by default. To use an OpenAI-
 
 - File-only rewind is unavailable. Paseo's chat archive works without provider-side archive and unarchive hooks.
 - The plugin uses Paseo's standard timeline rows. It supplies no custom timeline renderer.
+- Copilot standalone JavaScript extensions run in the Copilot CLI. Paseo sessions still discover Copilot skills, agents, and MCP configuration.
 - Commands that require Copilot's terminal interface run in the Copilot CLI. Existing Paseo chats from the built-in ACP provider stay with that provider.
 - Provider settings show the installed runtime version. Update the SDK runtime through the Git-installed Paseo plugin.
 

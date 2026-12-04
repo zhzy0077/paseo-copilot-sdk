@@ -90,7 +90,7 @@ export class CopilotSessionBridge {
 		const endpoint = configuredEndpoint(env);
 		this.defaultModel = endpoint?.id ?? DEFAULT_MODEL;
 		this.assertModeAllowed(config.mode);
-		const { client, sdkPath } = await this.makeClient(
+		const { client } = await this.makeClient(
 			launch,
 			env,
 			config.cwd,
@@ -162,7 +162,8 @@ export class CopilotSessionBridge {
 						: { approved: false, feedback: answer.message };
 				},
 			},
-			extensions: { sdkPath },
+			// Standalone extensions require a connection-level launch provider.
+			extensions: { enabled: false },
 			model: config.model ?? endpoint?.id,
 			systemMessage: config.systemPrompt
 				? { mode: "append", content: config.systemPrompt }

@@ -3,8 +3,7 @@ import type {
 	ProviderLaunch,
 	ProviderSessionConfig,
 } from "@getpaseo/plugin/server/provider";
-import { dirname, isAbsolute } from "node:path";
-import { fileURLToPath } from "node:url";
+import { isAbsolute } from "node:path";
 
 type Wrap = ProviderSessionConfig["wrap"];
 
@@ -69,5 +68,5 @@ export async function connectSdk(
 			...(wrap ? await wrappedRuntime(location, launch, wrap) : {}),
 		}),
 	});
-	return { client, sdkPath: dirname(fileURLToPath(location)) };
+	return { client };
 }

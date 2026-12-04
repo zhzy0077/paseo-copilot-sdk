@@ -6,6 +6,7 @@ import type {
 } from "@getpaseo/plugin/server/provider";
 import type {
 	CopilotClient,
+	CreateSessionOptions,
 	MessageOptions,
 	SessionEvent,
 } from "@microsoft/copilot-sdk";
@@ -14,9 +15,10 @@ import { CopilotSessionBridge } from "../server/session.js";
 type Prompt = Extract<ProviderInput, { type: "session.prompt" }>["prompt"];
 const launch = { command: "unused", args: [], env: {} };
 
-async function setup() {
+async function setup(nativeSessionId?: string) {
 	const events: ProviderEvent[] = [];
 	const sent: MessageOptions[] = [];
+	const opened: CreateSessionOptions[] = [];
 	let receive = (_event: SessionEvent) => {};
 	const nativeSession = {
 		rpc: {
@@ -45,7 +47,12 @@ async function setup() {
 		async listModels() {
 			return [];
 		},
-		async createSession() {
+		async createSession(options: CreateSessionOptions) {
+			opened.push(options);
+			return nativeSession;
+		},
+		async resumeSession(_id: string, options: CreateSessionOptions) {
+			opened.push(options);
 			return nativeSession;
 		},
 	} as unknown as CopilotClient;
@@ -62,19 +69,36 @@ async function setup() {
 				persist: true,
 			},
 			history: "skip",
+			persistence: nativeSessionId
+				? { version: 1, data: nativeSessionId }
+				: undefined,
 		},
 		["prompt.message", "prompt.steer", "session.persistence"],
 		(event) => events.push(event),
-		async () => ({ client, sdkPath: "/tmp" }),
+		async () => ({ client }),
 	);
 	await bridge.open(launch);
 	return {
 		bridge,
 		sent,
 		events,
+		opened,
 		receive: (event: SessionEvent) => receive(event),
 	};
 }
+
+test("standalone extensions stay disabled on create and resume", async () => {
+	const created = await setup();
+	const resumed = await setup("native-id");
+	assert.deepEqual(
+		created.opened.map(({ extensions }) => extensions),
+		[{ enabled: false }],
+	);
+	assert.deepEqual(
+		resumed.opened.map(({ extensions }) => extensions),
+		[{ enabled: false }],
+	);
+});
 
 function prompt(clientMessageId: string, delivery: Prompt["delivery"]): Prompt {
 	return {
