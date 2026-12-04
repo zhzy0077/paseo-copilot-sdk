@@ -21,11 +21,13 @@ async function setup({
 	enableExtensions = false,
 	readCommands = async () => ({ commands: [] }),
 	submit = async () => "message-id",
+	clearQueue = async () => {},
 }: {
 	nativeSessionId?: string;
 	enableExtensions?: boolean;
 	readCommands?: () => Promise<{ commands: [] }>;
 	submit?: () => Promise<string>;
+	clearQueue?: () => Promise<void>;
 } = {}) {
 	const events: ProviderEvent[] = [];
 	const sent: MessageOptions[] = [];
@@ -34,6 +36,7 @@ async function setup({
 	const nativeSession = {
 		rpc: {
 			commands: { list: readCommands },
+			queue: { clear: clearQueue },
 			model: { getCurrent: async () => ({ modelId: "auto" }) },
 			mode: { get: async () => "interactive" },
 			permissions: {
@@ -54,6 +57,7 @@ async function setup({
 			sent.push(message);
 			return submit();
 		},
+		async abort() {},
 	};
 	const client = {
 		async start() {},
@@ -187,6 +191,35 @@ test("Paseo admits the first prompt while Copilot waits for extension approval",
 	finishSubmission();
 	await prompting;
 	assert.equal(results().length, 1);
+});
+
+test("stopping during extension approval cancels the admitted prompt", async () => {
+	let cancelSubmission: (() => void) | undefined;
+	const submission = new Promise<string>((_, reject) => {
+		cancelSubmission = () => reject(new Error("Message admission cancelled"));
+	});
+	const { bridge, events, opened } = await setup({
+		enableExtensions: true,
+		submit: () => submission,
+		clearQueue: async () => cancelSubmission?.(),
+	});
+	const decide = opened[0]?.permissions?.onRequest;
+	assert.ok(decide);
+	const approval = decide(
+		{ kind: "extension-launch", extensionName: "project:test" },
+		{ sessionId: "native-id" },
+	);
+	await Promise.all([
+		bridge.prompt(prompt("initial", "auto")),
+		bridge.interrupt(),
+	]);
+	assert.deepEqual(await approval, { kind: "reject", feedback: undefined });
+	assert.deepEqual(
+		events
+			.filter((event) => event.type === "session.turn")
+			.map(({ state }) => state),
+		["started", "canceled"],
+	);
 });
 
 function prompt(clientMessageId: string, delivery: Prompt["delivery"]): Prompt {

@@ -313,7 +313,10 @@ export class CopilotSessionBridge {
 		try {
 			await session.send(message);
 		} catch (error) {
-			if (!steering && this.active === turn) this.finishTurn("failed", error);
+			if (!steering && this.active === turn) {
+				if (this.stopping) this.finishTurn("canceled");
+				else this.finishTurn("failed", error);
+			}
 			if (!steering && turn.admitted) return;
 			throw error;
 		}
