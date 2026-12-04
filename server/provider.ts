@@ -105,13 +105,7 @@ function createConnection(
 		};
 		signal.addEventListener("abort", abort, { once: true });
 		try {
-			const connected = await connectSdk(
-				launch,
-				launch.env,
-				input.cwd,
-				undefined,
-				signal,
-			);
+			const connected = await connectSdk(launch, { cwd: input.cwd, signal });
 			client = connected.client;
 			signal.throwIfAborted();
 			const event = await read(client);

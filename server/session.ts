@@ -23,7 +23,7 @@ import type {
 	SessionEvent,
 } from "@microsoft/copilot-sdk";
 import { CopilotSubagents } from "./subagents.js";
-import { connectSdk } from "./sdk.js";
+import { connectSdk, sessionExtensions } from "./sdk.js";
 import {
 	AGENT_OPTION,
 	configuredEndpoint,
@@ -40,22 +40,32 @@ export type OpenSession = Extract<ProviderInput, { type: "session.open" }>;
 type Prompt = Extract<ProviderInput, { type: "session.prompt" }>["prompt"];
 type ToolRow = Extract<ProviderTimelineItem, { type: "tool_call" }>;
 type TurnEnd = "completed" | "canceled" | "failed";
+type ActiveTurn = {
+	id: string;
+	clientMessageId: string;
+	admitted: boolean;
+	submitted: boolean;
+};
 
 export class CopilotSessionBridge {
 	private client?: CopilotClient;
 	private session?: CopilotSession;
 	private unsubscribe?: () => void;
 	private closing?: Promise<void>;
-	private active?: { id: string; clientMessageId: string };
+	private active?: ActiveTurn;
 	private stopping = false;
 	private readonly permissions = new Map<
 		string,
-		(response: ProviderPermissionResponse) => void
+		{
+			resolve: (response: ProviderPermissionResponse) => void;
+			blocksSubmission: boolean;
+		}
 	>();
 	readonly subagents: CopilotSubagents;
 	private defaultModel = DEFAULT_MODEL;
 	private models: ProviderCatalog["models"] = [];
 	private commands = new Set<string>();
+	private commandRefresh = 0;
 	private configuring = false;
 	private stateRefresh?: Promise<void>;
 	private context: ProviderUsage = {};
@@ -90,17 +100,25 @@ export class CopilotSessionBridge {
 		const endpoint = configuredEndpoint(env);
 		this.defaultModel = endpoint?.id ?? DEFAULT_MODEL;
 		this.assertModeAllowed(config.mode);
-		const { client } = await this.makeClient(
-			launch,
-			env,
-			config.cwd,
-			config.wrap,
-		);
+		const extensionSupport =
+			config.toolPolicy === undefined &&
+			this.capabilities.includes("permission");
+		const { client, sdkPath } = await this.makeClient(launch, {
+			environment: env,
+			cwd: config.cwd,
+			wrap: config.wrap,
+			extensionSupport,
+		});
 		if (this.closing) {
 			await client.stop();
 			throw new Error("The Copilot session closed during startup.");
 		}
 		this.client = client;
+		const extensions = extensionSupport
+			? await sessionExtensions(client, sdkPath)
+			: { enabled: false };
+		if (this.closing)
+			throw new Error("The Copilot session closed during startup.");
 		const options: CreateSessionOptions = {
 			workingDirectory: config.cwd,
 			enableConfigDiscovery: config.toolPolicy === undefined,
@@ -162,8 +180,7 @@ export class CopilotSessionBridge {
 						: { approved: false, feedback: answer.message };
 				},
 			},
-			// Standalone extensions require a connection-level launch provider.
-			extensions: { enabled: false },
+			extensions,
 			model: config.model ?? endpoint?.id,
 			systemMessage: config.systemPrompt
 				? { mode: "append", content: config.systemPrompt }
@@ -182,7 +199,13 @@ export class CopilotSessionBridge {
 				),
 			},
 			permissions: {
-				mode: config.toolPolicy ? "manual" : undefined,
+				// Start in manual mode until Paseo applies the selected mode. A
+				// native import with no mode selection keeps its saved permissions.
+				mode:
+					config.toolPolicy ||
+					(extensions.enabled && (!persistence || config.mode))
+						? "manual"
+						: undefined,
 				onRequest: (request) => this.askPermission(request),
 			},
 		};
@@ -209,7 +232,11 @@ export class CopilotSessionBridge {
 		const rewind = this.capabilities.includes("session.revert.both")
 			? await session.rpc.history.listRewindPoints()
 			: undefined;
-		const commands = await this.readCommands(session);
+		// Copilot can wait for an eager extension's launch approval before listing
+		// commands. Paseo can answer permission requests once the agent has opened.
+		const commands = extensions.enabled
+			? undefined
+			: await this.readCommands(session);
 
 		const replay =
 			history === "replay" && persistence ? await session.getEvents() : [];
@@ -229,9 +256,8 @@ export class CopilotSessionBridge {
 				: {}),
 		});
 		this.emit({ type: "session.config", sessionId, config: state });
-		if (this.capabilities.includes("prompt.command")) {
-			this.emit({ type: "session.commands", sessionId, commands });
-		}
+		if (commands && this.capabilities.includes("prompt.command"))
+			this.publishCommands(commands);
 
 		for (const event of replay) this.handleEvent(event, true);
 		if (persistence && this.capabilities.includes("session.metrics")) {
@@ -254,13 +280,15 @@ export class CopilotSessionBridge {
 		this.tools.clear();
 		this.unsubscribe = session.on((event) => this.handleEvent(event));
 		this.emit({ type: "session.ready", sessionId, requestId });
+		if (extensions.enabled && this.capabilities.includes("prompt.command"))
+			this.refreshCommands();
 	}
 
 	async prompt(prompt: Prompt) {
 		const session = this.requireSession();
 		const steering = prompt.delivery === "steer";
 		const original = this.active;
-		if (steering && (!original || this.stopping)) {
+		if (steering && (!original?.submitted || this.stopping)) {
 			throw new Error("No running Copilot turn can accept this steer.");
 		}
 		if (!steering && (original || this.stopping)) {
@@ -272,21 +300,36 @@ export class CopilotSessionBridge {
 				: toMessageOptions(prompt);
 		if (!message) return;
 		const turn = original ?? this.startTurn(prompt.clientMessageId);
+		// Copilot can hold the initial send until extension approval. Admit it in
+		// Paseo first so the chat opens and the user can answer the request.
+		if (
+			!steering &&
+			[...this.permissions.values()].some(
+				({ blocksSubmission }) => blocksSubmission,
+			)
+		) {
+			this.admitTurn(turn);
+		}
 		try {
 			await session.send(message);
 		} catch (error) {
 			if (!steering && this.active === turn) this.finishTurn("failed", error);
+			if (!steering && turn.admitted) return;
 			throw error;
 		}
-		if (steering && prompt.clearPendingPermissions)
-			this.denyPendingPermissions();
+		if (!steering) {
+			turn.submitted = true;
+			this.admitTurn(turn);
+			return;
+		}
+		if (prompt.clearPendingPermissions) this.denyPendingPermissions();
 		// Copilot owns the message after send resolves. Even if it promotes a late steer
 		// to its queue, report admission against the original turn to prevent a duplicate send.
 		this.emit({
 			type: "session.prompt_result",
 			sessionId: this.input.sessionId,
 			clientMessageId: prompt.clientMessageId,
-			result: { type: steering ? "steer" : "turn", turnId: turn.id },
+			result: { type: "steer", turnId: turn.id },
 		});
 	}
 
@@ -296,6 +339,7 @@ export class CopilotSessionBridge {
 		if (!turn) return;
 		this.stopping = true;
 		try {
+			if (!turn.submitted) this.denyPendingPermissions();
 			try {
 				await session.rpc.queue.clear();
 			} finally {
@@ -415,10 +459,10 @@ export class CopilotSessionBridge {
 	}
 
 	answer(id: string, response: ProviderPermissionResponse) {
-		const resolve = this.permissions.get(id);
-		if (!resolve) return;
+		const pending = this.permissions.get(id);
+		if (!pending) return;
 		this.permissions.delete(id);
-		resolve(response);
+		pending.resolve(response);
 		this.emit({
 			type: "session.permission_resolved",
 			sessionId: this.input.sessionId,
@@ -472,12 +516,26 @@ export class CopilotSessionBridge {
 		) {
 			return { kind: "approve-once" };
 		}
-		const response = await this.requestPermission({
-			name: request.kind,
-			kind: "tool",
-			title: `Copilot requests ${request.kind} permission`,
-			input: { request: JSON.stringify(request, null, 2) },
-		});
+		const extension =
+			request.kind === "extension-launch" ||
+			request.kind === "extension-env-access";
+		const response = await this.requestPermission(
+			{
+				name: request.kind,
+				kind: "tool",
+				title:
+					request.kind === "extension-launch"
+						? `Launch Copilot extension ${request.extensionName}`
+						: request.kind === "extension-env-access"
+							? `Share environment variables with ${request.extensionName}`
+							: `Copilot requests ${request.kind} permission`,
+				...(request.kind === "extension-env-access"
+					? { description: request.environmentVariables.join(", ") }
+					: {}),
+				input: { request: JSON.stringify(request, null, 2) },
+			},
+			extension && !request.toolCallId,
+		);
 		return response.behavior === "allow"
 			? { kind: "approve-once" }
 			: { kind: "reject", feedback: response.message };
@@ -527,6 +585,7 @@ export class CopilotSessionBridge {
 
 	private requestPermission(
 		request: Omit<ProviderPermissionRequest, "id">,
+		blocksSubmission = false,
 	): Promise<ProviderPermissionResponse> {
 		if (
 			this.closing ||
@@ -537,12 +596,13 @@ export class CopilotSessionBridge {
 		}
 		const id = randomUUID();
 		return new Promise((resolve) => {
-			this.permissions.set(id, resolve);
+			this.permissions.set(id, { resolve, blocksSubmission });
 			this.emit({
 				type: "session.permission",
 				sessionId: this.input.sessionId,
 				request: { id, ...request },
 			});
+			if (blocksSubmission && this.active) this.admitTurn(this.active);
 		});
 	}
 
@@ -555,19 +615,40 @@ export class CopilotSessionBridge {
 		session: CopilotSession,
 	): Promise<ProviderCommand[]> {
 		if (!this.capabilities.includes("prompt.command")) return [];
-		const { commands } = await session.rpc.commands.list();
+		const { commands } = await session.rpc.commands.list({
+			includeClientCommands: true,
+		});
 		const supported = commands.filter(
 			(command) =>
 				command.kind === "skill" ||
+				command.kind === "client" ||
 				["compact", "plan", "agent", "model"].includes(command.name),
 		);
-		this.commands = new Set(supported.map(({ name }) => name));
 		return supported.map((command) => ({
 			name: command.name,
 			description: command.description,
 			argumentHint: command.input?.hint,
 			kind: command.kind === "skill" ? "skill" : "command",
 		}));
+	}
+
+	private publishCommands(commands: ProviderCommand[]) {
+		this.commands = new Set(commands.map(({ name }) => name));
+		this.emit({
+			type: "session.commands",
+			sessionId: this.input.sessionId,
+			commands,
+		});
+	}
+
+	private refreshCommands() {
+		const refresh = ++this.commandRefresh;
+		void this.readCommands(this.requireSession())
+			.then((commands) => {
+				if (!this.closing && refresh === this.commandRefresh)
+					this.publishCommands(commands);
+			})
+			.catch(() => {});
 	}
 
 	private async invokeCommand(
@@ -715,7 +796,12 @@ export class CopilotSessionBridge {
 	}
 
 	private startTurn(clientMessageId: string) {
-		const turn = { id: randomUUID(), clientMessageId };
+		const turn: ActiveTurn = {
+			id: randomUUID(),
+			clientMessageId,
+			admitted: false,
+			submitted: false,
+		};
 		this.active = turn;
 		this.turnUsage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
 		this.emit({
@@ -725,6 +811,17 @@ export class CopilotSessionBridge {
 			state: "started",
 		});
 		return turn;
+	}
+
+	private admitTurn(turn: ActiveTurn) {
+		if (turn.admitted) return;
+		turn.admitted = true;
+		this.emit({
+			type: "session.prompt_result",
+			sessionId: this.input.sessionId,
+			clientMessageId: turn.clientMessageId,
+			result: { type: "turn", turnId: turn.id },
+		});
 	}
 
 	private finishTurn(state: TurnEnd, cause?: unknown) {
@@ -773,7 +870,7 @@ export class CopilotSessionBridge {
 				) {
 					if (this.active && this.active.clientMessageId !== clientTurnId)
 						this.finishTurn("completed");
-					if (!this.active) this.startTurn(clientTurnId);
+					if (!this.active) this.startTurn(clientTurnId).submitted = true;
 				}
 				this.publish(
 					{
@@ -952,18 +1049,8 @@ export class CopilotSessionBridge {
 				if (!replay && !event.agentId) this.refreshConfig();
 				break;
 			case "commands.changed":
-				if (!replay && this.capabilities.includes("prompt.command")) {
-					void this.readCommands(this.requireSession())
-						.then((commands) => {
-							if (!this.closing)
-								this.emit({
-									type: "session.commands",
-									sessionId: this.input.sessionId,
-									commands,
-								});
-						})
-						.catch(() => {});
-				}
+				if (!replay && this.capabilities.includes("prompt.command"))
+					this.refreshCommands();
 				break;
 			case "session.compaction_start":
 				this.publish(

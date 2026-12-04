@@ -20,6 +20,9 @@ switch (action) {
 	case "--launcher-location":
 		console.log(fileURLToPath(import.meta.url));
 		break;
+	case "--node-executable":
+		console.log(process.execPath);
+		break;
 	case "--launch-wrapped": {
 		const [executable, ...argv] = args;
 		const child = crossSpawn(executable, argv, {

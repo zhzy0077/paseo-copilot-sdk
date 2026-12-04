@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import type {
 	ProviderEvent,
 	ProviderInput,
@@ -15,13 +16,24 @@ import { CopilotSessionBridge } from "../server/session.js";
 type Prompt = Extract<ProviderInput, { type: "session.prompt" }>["prompt"];
 const launch = { command: "unused", args: [], env: {} };
 
-async function setup(nativeSessionId?: string) {
+async function setup({
+	nativeSessionId,
+	enableExtensions = false,
+	readCommands = async () => ({ commands: [] }),
+	submit = async () => "message-id",
+}: {
+	nativeSessionId?: string;
+	enableExtensions?: boolean;
+	readCommands?: () => Promise<{ commands: [] }>;
+	submit?: () => Promise<string>;
+} = {}) {
 	const events: ProviderEvent[] = [];
 	const sent: MessageOptions[] = [];
 	const opened: CreateSessionOptions[] = [];
 	let receive = (_event: SessionEvent) => {};
 	const nativeSession = {
 		rpc: {
+			commands: { list: readCommands },
 			model: { getCurrent: async () => ({ modelId: "auto" }) },
 			mode: { get: async () => "interactive" },
 			permissions: {
@@ -40,10 +52,23 @@ async function setup(nativeSessionId?: string) {
 		},
 		async send(message: MessageOptions) {
 			sent.push(message);
-			return "message-id";
+			return submit();
 		},
 	};
 	const client = {
+		async start() {},
+		rpc: {
+			user: {
+				settings: {
+					get: async () => ({
+						settings: {
+							extensions: { value: { enabled: true }, isDefault: true },
+							experimental: { value: enableExtensions },
+						},
+					}),
+				},
+			},
+		},
 		async listModels() {
 			return [];
 		},
@@ -73,9 +98,15 @@ async function setup(nativeSessionId?: string) {
 				? { version: 1, data: nativeSessionId }
 				: undefined,
 		},
-		["prompt.message", "prompt.steer", "session.persistence"],
+		[
+			"prompt.message",
+			"prompt.command",
+			"prompt.steer",
+			"session.persistence",
+			"permission",
+		],
 		(event) => events.push(event),
-		async () => ({ client }),
+		async () => ({ client, sdkPath: "/copilot-sdk" }),
 	);
 	await bridge.open(launch);
 	return {
@@ -87,9 +118,9 @@ async function setup(nativeSessionId?: string) {
 	};
 }
 
-test("standalone extensions stay disabled on create and resume", async () => {
+test("standalone extensions stay disabled unless enabled in Copilot", async () => {
 	const created = await setup();
-	const resumed = await setup("native-id");
+	const resumed = await setup({ nativeSessionId: "native-id" });
 	assert.deepEqual(
 		created.opened.map(({ extensions }) => extensions),
 		[{ enabled: false }],
@@ -98,6 +129,64 @@ test("standalone extensions stay disabled on create and resume", async () => {
 		resumed.opened.map(({ extensions }) => extensions),
 		[{ enabled: false }],
 	);
+});
+
+test("opening an extension-enabled chat does not wait for command discovery", async () => {
+	let finishCommands: (() => void) | undefined;
+	const commands = new Promise<{ commands: [] }>((resolve) => {
+		finishCommands = () => resolve({ commands: [] });
+	});
+	const { events } = await setup({
+		enableExtensions: true,
+		readCommands: () => commands,
+	});
+	assert.ok(events.some(({ type }) => type === "session.ready"));
+	assert.ok(events.every(({ type }) => type !== "session.commands"));
+	assert.ok(finishCommands);
+	finishCommands();
+	await setImmediate();
+	assert.ok(events.some(({ type }) => type === "session.commands"));
+});
+
+test("Copilot's extension preference applies to create and resume", async () => {
+	for (const nativeSessionId of [undefined, "native-id"]) {
+		const { opened } = await setup({ nativeSessionId, enableExtensions: true });
+		assert.deepEqual(
+			opened.map(({ extensions }) => extensions),
+			[{ enabled: true, sdkPath: "/copilot-sdk" }],
+		);
+	}
+});
+
+test("Paseo admits the first prompt while Copilot waits for extension approval", async () => {
+	let finishSubmission: (() => void) | undefined;
+	const submission = new Promise<string>((resolve) => {
+		finishSubmission = () => resolve("message-id");
+	});
+	const { bridge, events, opened } = await setup({
+		enableExtensions: true,
+		submit: () => submission,
+	});
+	const decide = opened[0]?.permissions?.onRequest;
+	assert.ok(decide);
+	const approval = decide(
+		{ kind: "extension-launch", extensionName: "project:test" },
+		{ sessionId: "native-id" },
+	);
+	const permission = events.find(
+		(event) => event.type === "session.permission",
+	);
+	assert.ok(permission);
+	const prompting = bridge.prompt(prompt("initial", "auto"));
+	const results = () =>
+		events.filter((event) => event.type === "session.prompt_result");
+	assert.equal(results().length, 1);
+	bridge.answer(permission.request.id, { behavior: "deny" });
+	assert.deepEqual(await approval, { kind: "reject", feedback: undefined });
+	assert.ok(finishSubmission);
+	finishSubmission();
+	await prompting;
+	assert.equal(results().length, 1);
 });
 
 function prompt(clientMessageId: string, delivery: Prompt["delivery"]): Prompt {

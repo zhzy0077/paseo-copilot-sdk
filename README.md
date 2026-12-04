@@ -28,11 +28,16 @@ On a host that previously used a local directory installation, remove that plugi
 
 The plugin uses GitHub Copilot's inference service by default. To use an OpenAI-compatible endpoint, set `COPILOT_SDK_BASE_URL` and `COPILOT_SDK_MODEL` in the provider environment. Supply `COPILOT_SDK_API_KEY` there if the endpoint requires one.
 
+### Copilot extensions
+
+On the daemon host, enable experimental features in Copilot CLI with `/settings experimental on` and enable extensions under `/extensions mode`. Open a new Paseo chat or reload an existing one to pick up the saved settings.
+
+Copilot discovers eligible extensions and retains its launch and environment-variable permission policies. Paseo shows the extension name on the launch approval and the requested variable names on any separate environment approval. Extension tools and supported commands become available in the chat. Sessions restricted to exact MCP grants keep standalone extensions disabled.
+
 ### Provider limits
 
 - File-only rewind is unavailable. Paseo's chat archive works without provider-side archive and unarchive hooks.
 - The plugin uses Paseo's standard timeline rows. It supplies no custom timeline renderer.
-- Copilot standalone JavaScript extensions run in the Copilot CLI. Paseo sessions still discover Copilot skills, agents, and MCP configuration.
 - Commands that require Copilot's terminal interface run in the Copilot CLI. Existing Paseo chats from the built-in ACP provider stay with that provider.
 - Provider settings show the installed runtime version. Update the SDK runtime through the Git-installed Paseo plugin.
 
@@ -40,4 +45,4 @@ The plugin uses GitHub Copilot's inference service by default. To use an OpenAI-
 
 For a local directory install, run `npm ci` and `node bin/prepare-runtime.mjs` before adding the checkout to Paseo. The preparation command rewrites `server/runtime-command.ts` with a host-local path. Keep that generated path out of commits.
 
-Run `npm ci`, then `npm run typecheck`, `npm run lint`, and `npm test`. The two regression tests cover an accepted steer and a steer delivered after the original turn ends.
+Run `npm ci`, then `npm run typecheck`, `npm run lint`, and `npm test`. The regression tests cover extension settings on create and resume, an accepted steer, and a steer delivered after the original turn ends.
