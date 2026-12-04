@@ -1,3 +1,4 @@
+import { handleElicitation } from "./elicitation.js";
 import { randomUUID } from "node:crypto";
 import type {
 	ProviderCatalog,
@@ -23,9 +24,10 @@ import type {
 } from "@microsoft/copilot-sdk";
 import { CopilotSubagents } from "./subagents.js";
 import { connectSdk } from "./sdk.js";
-import { cloudSessionId } from "./sessions.js";
+import { cloudRepository, cloudSessionId } from "./sessions.js";
 import {
 	AGENT_OPTION,
+	CLOUD_MODE,
 	configuredEndpoint,
 	DEFAULT_MODE,
 	DEFAULT_MODEL,
@@ -52,7 +54,7 @@ export class CopilotSessionBridge {
 		(response: ProviderPermissionResponse) => void
 	>();
 	readonly subagents: CopilotSubagents;
-	private readonly cloudId: string | undefined;
+	private cloudId: string | undefined;
 	private defaultModel = DEFAULT_MODEL;
 	private models: ProviderCatalog["models"] = [];
 	private commands = new Set<string>();
@@ -80,7 +82,7 @@ export class CopilotSessionBridge {
 
 	async open(launch: ProviderLaunch) {
 		const { config, sessionId, requestId, persistence, history } = this.input;
-		if (this.cloudId) {
+		if (this.cloudId || (!persistence && config.mode === CLOUD_MODE)) {
 			await this.openCloud(launch, this.cloudId);
 			return;
 		}
@@ -116,6 +118,10 @@ export class CopilotSessionBridge {
 			},
 			github: endpoint ? { capi: { enabled: false } } : undefined,
 			interaction: {
+				onElicitationRequest: (request) =>
+					handleElicitation(request, (prompt) =>
+						this.requestPermission(prompt),
+					),
 				onUserInputRequest: async (request) => {
 					const choices = request.choices ?? [];
 					const answer = await this.askQuestion(
@@ -256,9 +262,9 @@ export class CopilotSessionBridge {
 		this.emit({ type: "session.ready", sessionId, requestId });
 	}
 
-	private async openCloud(launch: ProviderLaunch, id: string) {
+	private async openCloud(launch: ProviderLaunch, id?: string) {
 		const { config, sessionId, requestId, persistence, history } = this.input;
-		if (persistence?.version !== 1)
+		if (id && persistence?.version !== 1)
 			throw new Error("Unrecognized Copilot cloud session metadata.");
 		if (
 			config.wrap ||
@@ -269,6 +275,11 @@ export class CopilotSessionBridge {
 				"A Copilot cloud session cannot use local launch wrappers, tool policy, or inference settings.",
 			);
 		}
+		const repository = id
+			? undefined
+			: await cloudRepository(launch, config.cwd);
+		if (!id && !config.persist)
+			throw new Error("A new Copilot cloud session requires persistence.");
 		const { client } = await this.makeClient(
 			launch,
 			{ ...launch.env, ...config.env },
@@ -280,11 +291,39 @@ export class CopilotSessionBridge {
 		}
 		this.client = client;
 		await client.start();
-		const connected = await client.rpc.sessions.connect({ sessionId: id });
-		const session = await client.resumeSession(connected.sessionId, {
-			events: { streaming: true },
+		const buffered: SessionEvent[] = [];
+		let ready = false;
+		const common: CreateSessionOptions = {
+			events: {
+				streaming: true,
+				onEvent: (event) => {
+					if (this.closing) return;
+					if (ready) this.handleEvent(event);
+					else buffered.push(event);
+				},
+			},
+			interaction: {
+				onElicitationRequest: (request) =>
+					handleElicitation(request, (prompt) =>
+						this.requestPermission(prompt),
+					),
+			},
 			permissions: { onRequest: (request) => this.askPermission(request) },
-		});
+		};
+		const saved = persistence?.data;
+		const createdThroughPlugin =
+			typeof saved === "object" &&
+			saved !== null &&
+			!Array.isArray(saved) &&
+			saved.createdThroughPlugin === true;
+		const connected =
+			id && !createdThroughPlugin
+				? await client.rpc.sessions.connect({ sessionId: id })
+				: undefined;
+		const session = id
+			? await client.resumeSession(connected?.sessionId ?? id, common)
+			: await client.createSession({ ...common, cloud: { repository } });
+		this.cloudId = id ?? session.sessionId;
 		if (this.closing) {
 			await session.disconnect();
 			throw new Error("The Copilot session closed during startup.");
@@ -303,20 +342,34 @@ export class CopilotSessionBridge {
 			cwd: config.cwd,
 			capabilities,
 			restoration: "core",
-			persistence,
-			title: connected.metadata.name ?? connected.metadata.summary,
+			persistence: persistence ?? {
+				version: 1,
+				data: { cloudSessionId: session.sessionId, createdThroughPlugin: true },
+			},
+			title: connected?.metadata.name ?? connected?.metadata.summary,
 		});
 		this.emit({
 			type: "session.config",
 			sessionId,
-			config: { models: [], modes: [], thinkingOptions: [] },
+			config: {
+				models: [],
+				modes: [{ id: CLOUD_MODE, label: "Cloud" }],
+				mode: CLOUD_MODE,
+				thinkingOptions: [],
+			},
 		});
+		const replayed = new Set<string>();
 		if (history === "replay") {
-			for (const event of await session.getEvents())
+			for (const event of await session.getEvents()) {
+				replayed.add(event.id);
 				this.handleEvent(event, true);
+			}
 		}
-		this.unsubscribe = session.on((event) => this.handleEvent(event));
 		this.emit({ type: "session.ready", sessionId, requestId });
+		for (const event of buffered)
+			if (!replayed.has(event.id)) this.handleEvent(event);
+		buffered.length = 0;
+		ready = true;
 	}
 
 	async prompt(prompt: Prompt) {
@@ -843,7 +896,9 @@ export class CopilotSessionBridge {
 						text: content,
 						clientMessageId: clientTurnId,
 						revertToken:
-							!event.agentId && delivery !== "steering" ? event.id : undefined,
+							!this.cloudId && !event.agentId && delivery !== "steering"
+								? event.id
+								: undefined,
 					},
 					event,
 				);
@@ -893,6 +948,13 @@ export class CopilotSessionBridge {
 			}
 			case "tool.execution_start": {
 				const { toolCallId, toolName, arguments: args } = event.data;
+				const command =
+					args && typeof args === "object" && !Array.isArray(args)
+						? args.command
+						: undefined;
+				const shell =
+					typeof command === "string" &&
+					["bash", "powershell", "shell"].includes(toolName);
 				const row: ToolRow = {
 					type: "tool_call",
 					id: toolCallId,
@@ -900,10 +962,36 @@ export class CopilotSessionBridge {
 					name: toolName,
 					status: "running",
 					error: null,
-					detail: { type: "unknown", input: args ?? null, output: null },
+					detail: shell
+						? { type: "shell", command }
+						: { type: "unknown", input: args ?? null, output: null },
 				};
 				this.tools.set(toolCallId, row);
 				this.publish(row, event);
+				break;
+			}
+			case "tool.shell_output": {
+				const { toolCallId, text } = event.data;
+				const row = this.tools.get(toolCallId);
+				if (row?.detail.type !== "shell") break;
+				const next = {
+					...row,
+					detail: { ...row.detail, output: (row.detail.output ?? "") + text },
+				};
+				this.tools.set(toolCallId, next);
+				this.publish(next, event);
+				break;
+			}
+			case "tool.execution_progress": {
+				const { toolCallId, progressMessage } = event.data;
+				const row = this.tools.get(toolCallId);
+				if (row?.detail.type !== "unknown") break;
+				const next = {
+					...row,
+					detail: { ...row.detail, output: progressMessage },
+				};
+				this.tools.set(toolCallId, next);
+				this.publish(next, event);
 				break;
 			}
 			case "tool.execution_complete": {
@@ -914,11 +1002,21 @@ export class CopilotSessionBridge {
 				this.publish(
 					{
 						...row,
-						detail: {
-							type: "unknown",
-							input: row.detail.type === "unknown" ? row.detail.input : null,
-							output: result?.content ?? null,
-						},
+						detail:
+							row.detail.type === "shell"
+								? {
+										...row.detail,
+										output:
+											row.detail.output ??
+											result?.detailedContent ??
+											result?.content,
+									}
+								: {
+										type: "unknown",
+										input:
+											row.detail.type === "unknown" ? row.detail.input : null,
+										output: result?.detailedContent ?? result?.content ?? null,
+									},
 						...(success
 							? { status: "completed", error: null }
 							: { status: "failed", error: error?.message ?? "Tool failed" }),
@@ -961,6 +1059,22 @@ export class CopilotSessionBridge {
 					contextWindowMaxTokens: event.data.tokenLimit,
 				};
 				this.publishUsage();
+				break;
+			case "session.info":
+				if (
+					event.data.infoType === "remote" &&
+					event.data.url?.startsWith("https://")
+				) {
+					this.publish(
+						{
+							type: "notification",
+							id: event.id,
+							level: "info",
+							message: `Open in GitHub Copilot: ${event.data.url}`,
+						},
+						event,
+					);
+				}
 				break;
 			case "session.model_change":
 			case "session.mode_changed":

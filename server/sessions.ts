@@ -22,7 +22,7 @@ export function cloudSessionId(persistence?: ProviderPersistence) {
 	return undefined;
 }
 
-async function githubRepository(launch: ProviderLaunch, cwd: string) {
+export async function githubRepository(launch: ProviderLaunch, cwd: string) {
 	try {
 		const { stdout } = await execCommand(
 			"git",
@@ -48,6 +48,29 @@ async function githubRepository(launch: ProviderLaunch, cwd: string) {
 		// A non-Git workspace still has local Copilot sessions.
 	}
 	return undefined;
+}
+
+export async function cloudRepository(launch: ProviderLaunch, cwd: string) {
+	const repository = await githubRepository(launch, cwd);
+	if (!repository)
+		throw new Error(
+			"Cloud sessions need a workspace with a github.com origin.",
+		);
+	const [owner, name] = repository.split("/");
+	let branch: string | undefined;
+	try {
+		const { stdout } = await execCommand(
+			"git",
+			["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+			{ cwd, env: launch.env, timeout: 5000 },
+		);
+		const upstream = stdout.trim();
+		if (upstream.startsWith("origin/") && upstream.length > 7)
+			branch = upstream.slice(7);
+	} catch {
+		// GitHub selects its default branch if the local branch has no origin upstream.
+	}
+	return { owner, name, branch };
 }
 
 export async function listCopilotSessions(

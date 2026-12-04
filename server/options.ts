@@ -6,6 +6,7 @@ import type {
 import type { CopilotClient, CopilotSession } from "@microsoft/copilot-sdk";
 
 export const DEFAULT_MODE = "agent";
+export const CLOUD_MODE = "cloud";
 export const DEFAULT_MODEL = "auto";
 export const AGENT_OPTION = "agent";
 export const DEFAULT_AGENT = "";
@@ -82,7 +83,16 @@ export async function catalog(
 	const models = await listModels(client, endpoint);
 	return {
 		models,
-		modes: MODES,
+		modes: endpoint
+			? MODES
+			: [
+					...MODES,
+					{
+						id: CLOUD_MODE,
+						label: "Cloud",
+						description: "Start a Copilot agent on GitHub",
+					},
+				],
 		defaultMode: DEFAULT_MODE,
 		defaultModel:
 			endpoint?.id ??
