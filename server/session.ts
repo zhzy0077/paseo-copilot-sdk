@@ -22,6 +22,7 @@ import type {
 	PermissionRequestResult,
 	SessionEvent,
 } from "@microsoft/copilot-sdk";
+import { finishToolDetails, startToolDetail } from "./tool-details.js";
 import { CopilotSubagents } from "./subagents.js";
 import { connectSdk, sessionExtensions } from "./sdk.js";
 import {
@@ -931,14 +932,7 @@ export class CopilotSessionBridge {
 				break;
 			}
 			case "tool.execution_start": {
-				const { toolCallId, toolName, arguments: args } = event.data;
-				const command =
-					args && typeof args === "object" && !Array.isArray(args)
-						? args.command
-						: undefined;
-				const shell =
-					typeof command === "string" &&
-					["bash", "powershell", "shell"].includes(toolName);
+				const { toolCallId, toolName } = event.data;
 				const row: ToolRow = {
 					type: "tool_call",
 					id: toolCallId,
@@ -946,9 +940,7 @@ export class CopilotSessionBridge {
 					name: toolName,
 					status: "running",
 					error: null,
-					detail: shell
-						? { type: "shell", command }
-						: { type: "unknown", input: args ?? null, output: null },
+					detail: startToolDetail(event.data),
 				};
 				this.tools.set(toolCallId, row);
 				this.publish(row, event);
@@ -979,34 +971,26 @@ export class CopilotSessionBridge {
 				break;
 			}
 			case "tool.execution_complete": {
-				const { toolCallId, success, result, error } = event.data;
+				const { toolCallId, success, error } = event.data;
 				const row = this.tools.get(toolCallId);
 				this.tools.delete(toolCallId);
 				if (!row) break;
-				this.publish(
-					{
-						...row,
-						detail:
-							row.detail.type === "shell"
-								? {
-										...row.detail,
-										output:
-											row.detail.output ??
-											result?.detailedContent ??
-											result?.content,
-									}
-								: {
-										type: "unknown",
-										input:
-											row.detail.type === "unknown" ? row.detail.input : null,
-										output: result?.detailedContent ?? result?.content ?? null,
-									},
-						...(success
-							? { status: "completed", error: null }
-							: { status: "failed", error: error?.message ?? "Tool failed" }),
-					},
-					event,
-				);
+				const details = finishToolDetails(row.detail, event.data);
+				for (const [index, detail] of details.entries()) {
+					const id = index === 0 ? toolCallId : `${toolCallId}:file:${index}`;
+					this.publish(
+						{
+							...row,
+							id,
+							callId: id,
+							detail,
+							...(success
+								? { status: "completed", error: null }
+								: { status: "failed", error: error?.message ?? "Tool failed" }),
+						},
+						event,
+					);
+				}
 				break;
 			}
 			case "subagent.started":
