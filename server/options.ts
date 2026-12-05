@@ -10,11 +10,21 @@ import type {
 	CreateSessionOptions,
 } from "@microsoft/copilot-sdk";
 
-export const DEFAULT_MODE = "agent";
+export const DEFAULT_MODE = "manual";
 export const DEFAULT_MODEL = "auto";
 export const AGENT_OPTION = "agent";
 export const CONTEXT_OPTION = "contextTier";
+export const EXECUTION_OPTION = "execution";
 export const DEFAULT_AGENT = "";
+const EXECUTIONS = [
+	{ value: "agent", label: "Agent" },
+	{ value: "plan", label: "Plan" },
+	{ value: "autopilot", label: "Autopilot" },
+] as const;
+type Execution = (typeof EXECUTIONS)[number]["value"];
+type Approval = Parameters<
+	CopilotSession["rpc"]["permissions"]["setMode"]
+>[0]["mode"];
 
 type ContextTier = NonNullable<
 	NonNullable<CreateSessionOptions["inference"]>["contextTier"]
@@ -62,11 +72,61 @@ export async function readContextTiers(
 }
 
 export const MODES = [
-	{ id: DEFAULT_MODE, label: "Agent" },
-	{ id: "plan", label: "Plan" },
-	{ id: "autopilot", label: "Autopilot" },
-	{ id: "allow-all", label: "Allow All", isUnattended: true },
+	{ id: DEFAULT_MODE, label: "Manual Approval", colorTier: "safe" },
+	{ id: "assisted", label: "Assisted Approval", colorTier: "moderate" },
+	{
+		id: "allow-all",
+		label: "Allow All",
+		colorTier: "dangerous",
+		isUnattended: true,
+	},
 ] satisfies ProviderMode[];
+
+type ModeSettings = { approval?: Approval; execution?: Execution };
+
+export function resolveModeSettings(
+	mode: string | null | undefined,
+	execution: unknown,
+	exactToolPolicy: boolean,
+): ModeSettings {
+	let approval: Approval | undefined;
+	let legacyExecution: Execution | undefined;
+	switch (mode) {
+		case undefined:
+			break;
+		case null:
+		case DEFAULT_MODE:
+			approval = DEFAULT_MODE;
+			break;
+		case "assisted":
+		case "allow-all":
+			approval = mode;
+			break;
+		// Older Paseo records stored execution in the mode field.
+		case "agent":
+		case "plan":
+		case "autopilot":
+			approval = DEFAULT_MODE;
+			legacyExecution = mode;
+			break;
+		default:
+			throw new Error(`Unknown Copilot approval mode: ${mode}`);
+	}
+	const selected =
+		execution === undefined
+			? legacyExecution
+			: execution === null
+				? "agent"
+				: EXECUTIONS.find(({ value }) => value === execution)?.value;
+	if (execution != null && selected === undefined)
+		throw new Error("Choose a supported Copilot execution mode.");
+	if (
+		exactToolPolicy &&
+		((approval && approval !== DEFAULT_MODE) || selected === "autopilot")
+	)
+		throw new Error("This setting cannot run with an exact MCP tool policy.");
+	return { approval, execution: selected };
+}
 
 const BYOK_PROVIDER = "paseo-local";
 
@@ -148,6 +208,7 @@ export async function readConfig(
 	session: CopilotSession,
 	models: ProviderCatalog["models"],
 	contextTiers: ContextTiers,
+	exactToolPolicy = false,
 ): Promise<ProviderConfigState> {
 	const [model, nativeMode, permission, capabilities, agents, currentAgent] =
 		await Promise.all([
@@ -162,12 +223,6 @@ export async function readConfig(
 	const modelId = models.some(({ id }) => id === qualifiedModel)
 		? qualifiedModel
 		: model.modelId;
-	const mode =
-		nativeMode === "plan" || nativeMode === "autopilot"
-			? nativeMode
-			: permission.mode === "allow-all"
-				? "allow-all"
-				: DEFAULT_MODE;
 	const choices = agents.agents
 		.filter((agent) => agent.userInvocable !== false)
 		.map((agent) => ({
@@ -177,7 +232,17 @@ export async function readConfig(
 		}));
 	const selected = currentAgent.agent?.name ?? DEFAULT_AGENT;
 	const context = modelId ? contextTiers.get(modelId) : undefined;
-	const controls: ProviderOptionControl[] = [];
+	const controls: ProviderOptionControl[] = [
+		{
+			type: "select",
+			key: EXECUTION_OPTION,
+			label: "Execution",
+			defaultValue: "agent",
+			choices: EXECUTIONS.filter(
+				({ value }) => !exactToolPolicy || value !== "autopilot",
+			),
+		},
+	];
 	if (context)
 		controls.push({
 			type: "select",
@@ -196,15 +261,21 @@ export async function readConfig(
 	return {
 		model: modelId,
 		thinkingOption: model.reasoningEffort,
-		mode,
+		mode: permission.mode,
 		models,
 		modes: MODES.filter(
-			(item) => item.id !== "allow-all" || capabilities.bypassPermissions,
+			({ id }) =>
+				id === DEFAULT_MODE ||
+				(!exactToolPolicy &&
+					(id === "assisted"
+						? capabilities.assistedApproval
+						: capabilities.bypassPermissions)),
 		),
 		thinkingOptions:
 			models.find((item) => item.id === modelId)?.thinkingOptions ?? [],
 		controls,
 		providerOptions: {
+			[EXECUTION_OPTION]: nativeMode === "interactive" ? "agent" : nativeMode,
 			...(selected === DEFAULT_AGENT ? {} : { [AGENT_OPTION]: selected }),
 			...(context
 				? { [CONTEXT_OPTION]: model.contextTier ?? context.preferred }
@@ -213,27 +284,24 @@ export async function readConfig(
 	};
 }
 
-export async function setMode(session: CopilotSession, mode: string) {
-	const native = mode === "plan" || mode === "autopilot" ? mode : "interactive";
-	const permissions = mode === "allow-all" ? "allow-all" : "manual";
-	if (permissions === "manual") await setPermissions(session, permissions);
+export async function setExecution(
+	session: CopilotSession,
+	execution: Execution,
+) {
+	const native = execution === "agent" ? "interactive" : execution;
 	if ((await session.rpc.mode.get()) !== native) {
 		const result = await session.rpc.mode.set({ mode: native });
 		if ((await session.rpc.mode.get()) !== native) {
 			throw new Error(
 				result.message ??
 					result.warning ??
-					`Copilot did not switch to ${mode} mode.`,
+					`Copilot did not switch to ${execution} execution.`,
 			);
 		}
 	}
-	if (permissions === "allow-all") await setPermissions(session, permissions);
 }
 
-async function setPermissions(
-	session: CopilotSession,
-	mode: "manual" | "allow-all",
-) {
+export async function setPermissions(session: CopilotSession, mode: Approval) {
 	if ((await session.rpc.permissions.getMode()).mode === mode) return;
 	const result = await session.rpc.permissions.setMode({ mode });
 	if (!result.success || result.mode !== mode) {

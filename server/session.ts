@@ -18,8 +18,7 @@ import type {
 	CreateSessionOptions,
 	ExitPlanModeResult,
 	MessageOptions,
-	PermissionRequest,
-	PermissionRequestResult,
+	PermissionHandler,
 	SessionEvent,
 } from "@microsoft/copilot-sdk";
 import { finishToolDetails, startToolDetail } from "./tool-details.js";
@@ -31,14 +30,16 @@ import {
 	configuredEndpoint,
 	DEFAULT_MODE,
 	DEFAULT_MODEL,
+	EXECUTION_OPTION,
 	isContextTier,
 	listModels,
-	MODES,
 	readConfig,
 	readContextTiers,
+	resolveModeSettings,
 	type ContextTiers,
 	selectAgent,
-	setMode,
+	setExecution,
+	setPermissions,
 } from "./options.js";
 
 export type OpenSession = Extract<ProviderInput, { type: "session.open" }>;
@@ -196,11 +197,17 @@ export class CopilotSessionBridge {
 		const env = { ...launch.env, ...config.env };
 		const endpoint = configuredEndpoint(env);
 		const providerOptions = config.providerOptions ?? config.settings;
+		const exactToolPolicy = config.toolPolicy !== undefined;
+		const { approval, execution } = resolveModeSettings(
+			config.mode ??
+				(!persistence || exactToolPolicy ? DEFAULT_MODE : undefined),
+			providerOptions[EXECUTION_OPTION],
+			exactToolPolicy,
+		);
 		const contextTier = providerOptions[CONTEXT_OPTION];
 		if (contextTier != null && !isContextTier(contextTier))
 			throw new Error("Choose a supported Copilot context tier.");
 		this.defaultModel = endpoint?.id ?? DEFAULT_MODEL;
-		this.assertModeAllowed(config.mode);
 		const extensionSupport =
 			config.toolPolicy === undefined &&
 			this.capabilities.includes("permission");
@@ -300,14 +307,8 @@ export class CopilotSessionBridge {
 				),
 			},
 			permissions: {
-				// Start in manual mode until Paseo applies the selected mode. A
-				// native import with no mode selection keeps its saved permissions.
-				mode:
-					config.toolPolicy ||
-					(extensions.enabled && (!persistence || config.mode))
-						? "manual"
-						: undefined,
-				onRequest: (request) => this.askPermission(request),
+				mode: approval,
+				onRequest: this.askPermission,
 			},
 		};
 		const session =
@@ -328,18 +329,21 @@ export class CopilotSessionBridge {
 			if (modelId && tiers && contextTier !== (currentTier ?? tiers.preferred))
 				await this.switchContextTier(session, modelId, contextTier);
 		}
-		if (config.mode || !persistence || config.toolPolicy)
-			await setMode(session, config.mode ?? DEFAULT_MODE);
+		if (execution) await setExecution(session, execution);
+		else if (!persistence || exactToolPolicy || config.mode === "allow-all")
+			await setExecution(session, "agent");
+		if (approval) await setPermissions(session, approval);
 		const agentOption =
 			config.providerOptions?.[AGENT_OPTION] ?? config.settings[AGENT_OPTION];
 		if (typeof agentOption === "string")
 			await selectAgent(session, agentOption);
 
-		const state = await readConfig(session, this.models, this.contextTiers);
-		if (config.toolPolicy)
-			state.modes = state.modes.filter(
-				({ id }) => id !== "allow-all" && id !== "autopilot",
-			);
+		const state = await readConfig(
+			session,
+			this.models,
+			this.contextTiers,
+			exactToolPolicy,
+		);
 		const rewind = this.capabilities.includes("session.revert.both")
 			? await session.rpc.history.listRewindPoints()
 			: undefined;
@@ -502,14 +506,21 @@ export class CopilotSessionBridge {
 
 	async configure(changes: ProviderConfigChanges) {
 		const session = this.requireSession();
-		this.assertModeAllowed(changes.mode);
 		const options = changes.providerOptions ?? changes.settings ?? {};
 		if (
 			Object.keys(options).some(
-				(key) => key !== AGENT_OPTION && key !== CONTEXT_OPTION,
+				(key) =>
+					key !== AGENT_OPTION &&
+					key !== CONTEXT_OPTION &&
+					key !== EXECUTION_OPTION,
 			)
 		)
 			throw new Error("Unrecognized Copilot option.");
+		const { approval, execution } = resolveModeSettings(
+			changes.mode,
+			options[EXECUTION_OPTION],
+			this.input.config.toolPolicy !== undefined,
+		);
 		const agent = options[AGENT_OPTION];
 		const context = options[CONTEXT_OPTION];
 		if (context !== undefined && context !== null && !isContextTier(context))
@@ -576,8 +587,20 @@ export class CopilotSessionBridge {
 					});
 				}
 			}
-			if (changes.mode !== undefined)
-				await setMode(session, changes.mode ?? DEFAULT_MODE);
+			if (execution && approval) {
+				const previous = await session.rpc.mode.get();
+				await setExecution(session, execution);
+				try {
+					await setPermissions(session, approval);
+				} catch (error) {
+					await setExecution(
+						session,
+						previous === "interactive" ? "agent" : previous,
+					);
+					throw error;
+				}
+			} else if (execution) await setExecution(session, execution);
+			else if (approval) await setPermissions(session, approval);
 			if (agent !== undefined) await selectAgent(session, agent);
 		} finally {
 			try {
@@ -701,20 +724,10 @@ export class CopilotSessionBridge {
 		return this.session;
 	}
 
-	private assertModeAllowed(mode: string | null | undefined) {
-		if (typeof mode === "string" && !MODES.some((option) => option.id === mode))
-			throw new Error(`Unknown Copilot mode: ${mode}`);
-		if (
-			this.input.config.toolPolicy &&
-			(mode === "allow-all" || mode === "autopilot")
-		) {
-			throw new Error("This mode cannot run with an exact MCP tool policy.");
-		}
-	}
-
-	private async askPermission(
-		request: PermissionRequest,
-	): Promise<PermissionRequestResult> {
+	private readonly askPermission: PermissionHandler = async (
+		request,
+		invocation,
+	) => {
 		const { mcpServers, toolPolicy } = this.input.config;
 		if (
 			!this.stopping &&
@@ -729,6 +742,32 @@ export class CopilotSessionBridge {
 			)
 		) {
 			return { kind: "approve-once" };
+		}
+		const assessment = invocation.assistedApprovalAssessment;
+		if (
+			!this.stopping &&
+			!this.closing &&
+			!toolPolicy &&
+			assessment?.status === "completed" &&
+			assessment.recommendation === "approve" &&
+			!(
+				"managedApprovalRequired" in request && request.managedApprovalRequired
+			) &&
+			(await this.session?.rpc.permissions.getMode().catch(() => undefined))
+				?.mode === "assisted" &&
+			!this.stopping &&
+			!this.closing
+		) {
+			return {
+				kind: "attributed",
+				result: { kind: "approve-once" },
+				decisionContext: {
+					source: "assisted_approval",
+					surface: "sdk",
+					outcome: "auto_approved",
+					responseCapability: "interactive",
+				},
+			};
 		}
 		const extension =
 			request.kind === "extension-launch" ||
@@ -753,7 +792,7 @@ export class CopilotSessionBridge {
 		return response.behavior === "allow"
 			? { kind: "approve-once" }
 			: { kind: "reject", feedback: response.message };
-	}
+	};
 
 	private async askQuestion(
 		question: string,
@@ -1000,7 +1039,7 @@ export class CopilotSessionBridge {
 				break;
 			case "completed":
 				if (name === "plan" && "mode" in result && result.mode === "plan")
-					await setMode(session, "plan");
+					await setExecution(session, "plan");
 				if (result.message) this.commandNotice(result.message);
 				await this.publishConfig();
 				break;
@@ -1088,11 +1127,8 @@ export class CopilotSessionBridge {
 			this.requireSession(),
 			this.models,
 			this.contextTiers,
+			this.input.config.toolPolicy !== undefined,
 		);
-		if (this.input.config.toolPolicy)
-			config.modes = config.modes.filter(
-				({ id }) => id !== "allow-all" && id !== "autopilot",
-			);
 		this.emit({
 			type: "session.config",
 			sessionId: this.input.sessionId,

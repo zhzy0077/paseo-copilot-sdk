@@ -15,6 +15,7 @@ import type {
 import { CopilotSessionBridge } from "../server/session.js";
 
 type Prompt = Extract<ProviderInput, { type: "session.prompt" }>["prompt"];
+type OpenConfig = Extract<ProviderInput, { type: "session.open" }>["config"];
 const launch = { command: "unused", args: [], env: {} };
 
 async function setup({
@@ -27,6 +28,8 @@ async function setup({
 	contextTier,
 	finalizeObjective = async () => ({ success: true }),
 	listSchedules = async () => ({ entries: [] }),
+	config,
+	permissionCapabilities = { assistedApproval: true, bypassPermissions: true },
 }: {
 	nativeSessionId?: string;
 	enableExtensions?: boolean;
@@ -42,12 +45,21 @@ async function setup({
 		outcome: "applied" | "cancelled";
 	}) => Promise<{ success: boolean }>;
 	listSchedules?: CopilotSession["rpc"]["schedule"]["list"];
+	config?: Partial<OpenConfig>;
+	permissionCapabilities?: Awaited<
+		ReturnType<CopilotSession["rpc"]["permissions"]["getCapabilities"]>
+	>;
 } = {}) {
 	const events: ProviderEvent[] = [];
 	const sent: MessageOptions[] = [];
 	const opened: CreateSessionOptions[] = [];
 	let receive = (_event: SessionEvent) => {};
 	let activeTier = "default";
+	let execution: Awaited<ReturnType<CopilotSession["rpc"]["mode"]["get"]>> =
+		"interactive";
+	let approval: NonNullable<
+		NonNullable<CreateSessionOptions["permissions"]>["mode"]
+	> = "manual";
 	const nativeSession = {
 		internalRpc: { commands: { finalizeInvocationEffect: finalizeObjective } },
 		rpc: {
@@ -80,10 +92,29 @@ async function setup({
 					return { status: "applied", modelState: { contextTier: activeTier } };
 				},
 			},
-			mode: { get: async () => "interactive" },
+			mode: {
+				get: async () => execution,
+				set: async ({ mode }: { mode: typeof execution }) => {
+					execution = mode;
+					return {};
+				},
+			},
 			permissions: {
-				getMode: async () => ({ mode: "manual" }),
-				getCapabilities: async () => ({ bypassPermissions: true }),
+				getMode: async () => ({ mode: approval }),
+				getCapabilities: async () => permissionCapabilities,
+				setMode: async ({ mode }: { mode: typeof approval }) => {
+					const permitted =
+						mode === "manual" ||
+						(mode === "assisted"
+							? permissionCapabilities.assistedApproval
+							: permissionCapabilities.bypassPermissions);
+					if (permitted) approval = mode;
+					return {
+						success: permitted,
+						mode: approval,
+						reason: permitted ? undefined : "managed_policy",
+					};
+				},
 			},
 			agent: {
 				list: async () => ({ agents: [] }),
@@ -139,6 +170,7 @@ async function setup({
 				settings: {},
 				providerOptions: contextTier ? { contextTier } : undefined,
 				persist: true,
+				...config,
 			},
 			history: "skip",
 			persistence: nativeSessionId
@@ -172,20 +204,164 @@ test("publishes the model's context tiers and applies saved and live choices", a
 			event.type === "session.config" ? [event.config] : [],
 		);
 	assert.equal(configs().at(-1)?.providerOptions?.contextTier, "long_context");
-	assert.deepEqual(configs().at(-1)?.controls, [
-		{
-			type: "select",
-			key: "contextTier",
-			label: "Context window",
-			defaultValue: "default",
-			choices: [
-				{ value: "default", label: "272K" },
-				{ value: "long_context", label: "1.1M" },
-			],
-		},
-	]);
+	assert.deepEqual(
+		configs()
+			.at(-1)
+			?.controls?.filter(({ key }) => key === "contextTier"),
+		[
+			{
+				type: "select",
+				key: "contextTier",
+				label: "Context window",
+				defaultValue: "default",
+				choices: [
+					{ value: "default", label: "272K" },
+					{ value: "long_context", label: "1.1M" },
+				],
+			},
+		],
+	);
 	await bridge.configure({ providerOptions: { contextTier: null } });
 	assert.equal(configs().at(-1)?.providerOptions?.contextTier, "default");
+});
+
+test("changes approvals and execution independently and reports native state", async () => {
+	const { bridge, events } = await setup();
+	const state = () =>
+		events.filter((event) => event.type === "session.config").at(-1)?.config;
+	assert.deepEqual(
+		state()?.modes.map(({ id }) => id),
+		["manual", "assisted", "allow-all"],
+	);
+	assert.equal(
+		state()?.modes.find(({ id }) => id === "allow-all")?.isUnattended,
+		true,
+	);
+	await bridge.configure({ mode: "allow-all" });
+	await bridge.configure({ providerOptions: { execution: "autopilot" } });
+	assert.equal(state()?.mode, "allow-all");
+	assert.equal(state()?.providerOptions?.execution, "autopilot");
+	await bridge.configure({ mode: "assisted" });
+	assert.equal(state()?.mode, "assisted");
+	assert.equal(state()?.providerOptions?.execution, "autopilot");
+	await bridge.configure({ providerOptions: { execution: null } });
+	assert.equal(state()?.mode, "assisted");
+	assert.equal(state()?.providerOptions?.execution, "agent");
+});
+
+test("migrates the combined approval and execution settings on resume", async () => {
+	for (const [mode, approval, execution] of [
+		["agent", "manual", "agent"],
+		["plan", "manual", "plan"],
+		["autopilot", "manual", "autopilot"],
+		["allow-all", "allow-all", "agent"],
+	] as const) {
+		const { events } = await setup({
+			nativeSessionId: "native-id",
+			config: { mode },
+		});
+		const state = events.find(
+			(event) => event.type === "session.config",
+		)?.config;
+		assert.equal(state?.mode, approval);
+		assert.equal(state?.providerOptions?.execution, execution);
+	}
+});
+
+test("refuses unpermitted approvals without leaving the execution mode changed", async () => {
+	const { bridge, events } = await setup({
+		permissionCapabilities: {
+			assistedApproval: false,
+			bypassPermissions: false,
+		},
+	});
+	const state = () =>
+		events.filter((event) => event.type === "session.config").at(-1)?.config;
+	assert.deepEqual(
+		state()?.modes.map(({ id }) => id),
+		["manual"],
+	);
+	await assert.rejects(
+		bridge.configure({
+			mode: "allow-all",
+			providerOptions: { execution: "autopilot" },
+		}),
+		/managed_policy/,
+	);
+	assert.equal(state()?.providerOptions?.execution, "agent");
+});
+
+test("keeps exact MCP policies on manual approval", async () => {
+	const { bridge, events } = await setup({
+		config: { toolPolicy: { preapproved: [] } },
+	});
+	const state = events.find((event) => event.type === "session.config")?.config;
+	const execution = state?.controls?.find(({ key }) => key === "execution");
+	assert.deepEqual(
+		state?.modes.map(({ id }) => id),
+		["manual"],
+	);
+	assert.equal(execution?.type, "select");
+	assert.deepEqual(
+		execution?.choices.map(({ value }) => value),
+		["agent", "plan"],
+	);
+	await assert.rejects(
+		bridge.configure({ mode: "assisted" }),
+		/exact MCP tool policy/,
+	);
+	await assert.rejects(
+		bridge.configure({ providerOptions: { execution: "autopilot" } }),
+		/exact MCP tool policy/,
+	);
+});
+
+test("follows Copilot's assisted approval only while active and outside managed review", async () => {
+	const { bridge, events, opened } = await setup({
+		config: { mode: "assisted" },
+	});
+	const handler = opened[0].permissions?.onRequest;
+	assert.ok(handler);
+	const request = {
+		kind: "shell",
+		fullCommandText: "echo sample",
+	} as Parameters<typeof handler>[0];
+	const invocation = {
+		sessionId: "native-id",
+		assistedApprovalAssessment: {
+			status: "completed",
+			recommendation: "approve",
+		},
+	} as const;
+	const decision = await handler(request, invocation);
+	assert.equal(decision.kind, "attributed");
+	assert.equal(
+		decision.kind === "attributed" && decision.decisionContext.source,
+		"assisted_approval",
+	);
+	assert.ok(!events.some((event) => event.type === "session.permission"));
+
+	const requiresManagedApproval = handler(
+		{ ...request, managedApprovalRequired: true },
+		invocation,
+	);
+	const managed = events
+		.filter((event) => event.type === "session.permission")
+		.at(-1);
+	assert.ok(managed);
+	bridge.answer(managed.request.id, { behavior: "deny" });
+	assert.equal((await requiresManagedApproval).kind, "reject");
+
+	await bridge.configure({ mode: "manual" });
+	const requiresManualApproval = handler(request, invocation);
+	await setImmediate();
+	const manual = events
+		.filter((event) => event.type === "session.permission")
+		.at(-1);
+	assert.ok(manual);
+	assert.notEqual(manual.request.id, managed.request.id);
+	bridge.answer(manual.request.id, { behavior: "deny" });
+	assert.equal((await requiresManualApproval).kind, "reject");
 });
 
 test("standalone extensions stay disabled unless enabled in Copilot", async () => {

@@ -19,7 +19,9 @@ On a host that previously used a local directory installation, remove that plugi
 ## Provider features
 
 - Stream replies, reasoning, shell output, and tool progress. Send text, files, and images, steer a running turn, and stop it from Paseo.
-- Use Agent, Plan, Autopilot, and Allow All modes. Paseo shows approval requests, plan reviews, Copilot questions, and structured MCP forms. GitHub policy can restrict which approval modes are available.
+- Choose **Manual Approval**, **Assisted Approval**, or **Allow All** in Paseo's mode picker. GitHub policy determines which approval modes are available. Assisted Approval follows Copilot's recommendation when policy permits and shows a prompt for requests that still need your approval.
+- Choose **Agent**, **Plan**, or **Autopilot** in the separate **Execution** picker. Select **Allow All** with **Autopilot** when you want Copilot to keep working and approve tool requests automatically. Changing one picker preserves the other.
+- Paseo shows approval requests, plan reviews, Copilot questions, and structured MCP forms.
 - Select models, supported reasoning efforts, and discovered custom agents in the composer. Change those settings in an existing chat.
 - Choose **Context window** in the composer when Copilot offers two tiers for the selected model. The options use Copilot's labels, such as **272K** and **1.1M** for GPT-6.2 Sol. Copilot can reserve part of the long window for output, and long-context pricing can differ.
 - Type `/` in the composer to find available Copilot commands and skills. Use `/autopilot on` or `/autopilot off` to switch modes, `/goal <objective>` to set an objective, and `/fleet <prompt>` to start parallel subagent work. Run `/context` or `/usage` to inspect the current session, `/compact` to summarize its history, or `/plan` and `/review` for planning and code review. Inspect configuration with `/env`, `/list-dirs`, `/mcp`, `/skills`, and `/session`. Model-dependent structured output is available on new turns.
