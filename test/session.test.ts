@@ -22,22 +22,46 @@ async function setup({
 	readCommands = async () => ({ commands: [] }),
 	submit = async () => "message-id",
 	clearQueue = async () => {},
+	contextTier,
 }: {
 	nativeSessionId?: string;
 	enableExtensions?: boolean;
 	readCommands?: () => Promise<{ commands: [] }>;
 	submit?: () => Promise<string>;
 	clearQueue?: () => Promise<void>;
+	contextTier?: "default" | "long_context";
 } = {}) {
 	const events: ProviderEvent[] = [];
 	const sent: MessageOptions[] = [];
 	const opened: CreateSessionOptions[] = [];
 	let receive = (_event: SessionEvent) => {};
+	let activeTier = "default";
 	const nativeSession = {
 		rpc: {
 			commands: { list: readCommands },
 			queue: { clear: clearQueue },
-			model: { getCurrent: async () => ({ modelId: "auto" }) },
+			model: {
+				getCurrent: async () => ({
+					modelId: contextTier ? "test-model" : "auto",
+					contextTier: activeTier,
+				}),
+				list: async () => ({}),
+				getSelectionPolicy: async () => ({
+					models: [
+						{
+							modelId: "test-model",
+							contextTiers: [
+								{ value: "default", name: "272K" },
+								{ value: "long_context", name: "1.1M" },
+							],
+						},
+					],
+				}),
+				switchTo: async (request: { contextTier: string }) => {
+					activeTier = request.contextTier;
+					return { status: "applied", modelState: { contextTier: activeTier } };
+				},
+			},
 			mode: { get: async () => "interactive" },
 			permissions: {
 				getMode: async () => ({ mode: "manual" }),
@@ -95,6 +119,7 @@ async function setup({
 				env: {},
 				mcpServers: {},
 				settings: {},
+				providerOptions: contextTier ? { contextTier } : undefined,
 				persist: true,
 			},
 			history: "skip",
@@ -121,6 +146,29 @@ async function setup({
 		receive: (event: SessionEvent) => receive(event),
 	};
 }
+
+test("publishes the model's context tiers and applies saved and live choices", async () => {
+	const { bridge, events } = await setup({ contextTier: "long_context" });
+	const configs = () =>
+		events.flatMap((event) =>
+			event.type === "session.config" ? [event.config] : [],
+		);
+	assert.equal(configs().at(-1)?.providerOptions?.contextTier, "long_context");
+	assert.deepEqual(configs().at(-1)?.controls, [
+		{
+			type: "select",
+			key: "contextTier",
+			label: "Context window",
+			defaultValue: "default",
+			choices: [
+				{ value: "default", label: "272K" },
+				{ value: "long_context", label: "1.1M" },
+			],
+		},
+	]);
+	await bridge.configure({ providerOptions: { contextTier: null } });
+	assert.equal(configs().at(-1)?.providerOptions?.contextTier, "default");
+});
 
 test("standalone extensions stay disabled unless enabled in Copilot", async () => {
 	const created = await setup();

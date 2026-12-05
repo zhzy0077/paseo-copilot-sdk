@@ -21,6 +21,7 @@ On a host that previously used a local directory installation, remove that plugi
 - Stream replies, reasoning, shell output, and tool progress. Send text, files, and images, steer a running turn, and stop it from Paseo.
 - Use Agent, Plan, and Allow All modes. Paseo shows approval requests, plan reviews, Copilot questions, and structured MCP forms. GitHub policy can restrict which approval modes are available.
 - Select models, supported reasoning efforts, and discovered custom agents in the composer. Change those settings in an existing chat.
+- Choose **Context window** in the composer when Copilot offers two tiers for the selected model. The options use Copilot's labels, such as **272K** and **1.1M** for GPT-6.2 Sol. Copilot can reserve part of the long window for output, and long-context pricing can differ.
 - Use discovered Copilot skills and the `/compact`, `/plan`, `/agent`, and `/model` commands when Copilot exposes them. Model-dependent structured output is available on new turns.
 - Resume plugin chats or import local Copilot CLI sessions. Rewind the conversation, with captured file changes when the session has file tracking. New persistent plugin chats enable file tracking from the first turn.
 - See Copilot subagents and their activity, context-window usage, token totals, and the signed-in account’s available quota in Paseo.

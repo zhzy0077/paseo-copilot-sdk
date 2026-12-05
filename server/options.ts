@@ -2,13 +2,64 @@ import type {
 	ProviderCatalog,
 	ProviderConfigState,
 	ProviderMode,
+	ProviderOptionControl,
 } from "@getpaseo/plugin/server/provider";
-import type { CopilotClient, CopilotSession } from "@microsoft/copilot-sdk";
+import type {
+	CopilotClient,
+	CopilotSession,
+	CreateSessionOptions,
+} from "@microsoft/copilot-sdk";
 
 export const DEFAULT_MODE = "agent";
 export const DEFAULT_MODEL = "auto";
 export const AGENT_OPTION = "agent";
+export const CONTEXT_OPTION = "contextTier";
 export const DEFAULT_AGENT = "";
+
+type ContextTier = NonNullable<
+	NonNullable<CreateSessionOptions["inference"]>["contextTier"]
+>;
+type ContextChoice = { value: ContextTier; label: string };
+export type ContextTiers = ReadonlyMap<
+	string,
+	{
+		choices: ContextChoice[];
+		preferred: ContextTier;
+	}
+>;
+
+export function isContextTier(value: unknown): value is ContextTier {
+	return value === "default" || value === "long_context";
+}
+
+export async function readContextTiers(
+	session: CopilotSession,
+): Promise<ContextTiers> {
+	// The policy endpoint reads the session catalog once model.list has loaded it.
+	await session.rpc.model.list();
+	const { models } = await session.rpc.model.getSelectionPolicy();
+	const tiers = new Map<
+		string,
+		{ choices: ContextChoice[]; preferred: ContextTier }
+	>();
+	for (const model of models) {
+		const choices: ContextChoice[] = (model.contextTiers ?? []).flatMap(
+			({ value, name }) =>
+				isContextTier(value) ? [{ value, label: name }] : [],
+		);
+		if (choices.length < 2 || model.needsEnablement) continue;
+		const preferred = isContextTier(model.defaultContextTier)
+			? model.defaultContextTier
+			: "default";
+		tiers.set(
+			model.providerId && model.providerId !== "copilot"
+				? `${model.providerId}/${model.modelId}`
+				: model.modelId,
+			{ choices, preferred },
+		);
+	}
+	return tiers;
+}
 
 export const MODES = [
 	{ id: DEFAULT_MODE, label: "Agent" },
@@ -95,6 +146,7 @@ export async function catalog(
 export async function readConfig(
 	session: CopilotSession,
 	models: ProviderCatalog["models"],
+	contextTiers: ContextTiers,
 ): Promise<ProviderConfigState> {
 	const [model, nativeMode, permission, capabilities, agents, currentAgent] =
 		await Promise.all([
@@ -123,6 +175,23 @@ export async function readConfig(
 			description: agent.description,
 		}));
 	const selected = currentAgent.agent?.name ?? DEFAULT_AGENT;
+	const context = modelId ? contextTiers.get(modelId) : undefined;
+	const controls: ProviderOptionControl[] = [];
+	if (context)
+		controls.push({
+			type: "select",
+			key: CONTEXT_OPTION,
+			label: "Context window",
+			defaultValue: context.preferred,
+			choices: context.choices,
+		});
+	if (choices.length)
+		controls.push({
+			type: "select",
+			key: AGENT_OPTION,
+			label: "Copilot agent",
+			choices: [{ value: DEFAULT_AGENT, label: "Default agent" }, ...choices],
+		});
 	return {
 		model: modelId,
 		thinkingOption: model.reasoningEffort,
@@ -133,22 +202,13 @@ export async function readConfig(
 		),
 		thinkingOptions:
 			models.find((item) => item.id === modelId)?.thinkingOptions ?? [],
-		controls:
-			choices.length > 0
-				? [
-						{
-							type: "select",
-							key: AGENT_OPTION,
-							label: "Copilot agent",
-							choices: [
-								{ value: DEFAULT_AGENT, label: "Default agent" },
-								...choices,
-							],
-						},
-					]
-				: [],
-		providerOptions:
-			selected === DEFAULT_AGENT ? {} : { [AGENT_OPTION]: selected },
+		controls,
+		providerOptions: {
+			...(selected === DEFAULT_AGENT ? {} : { [AGENT_OPTION]: selected }),
+			...(context
+				? { [CONTEXT_OPTION]: model.contextTier ?? context.preferred }
+				: {}),
+		},
 	};
 }
 

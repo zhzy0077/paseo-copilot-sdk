@@ -27,12 +27,16 @@ import { CopilotSubagents } from "./subagents.js";
 import { connectSdk, sessionExtensions } from "./sdk.js";
 import {
 	AGENT_OPTION,
+	CONTEXT_OPTION,
 	configuredEndpoint,
 	DEFAULT_MODE,
 	DEFAULT_MODEL,
+	isContextTier,
 	listModels,
 	MODES,
 	readConfig,
+	readContextTiers,
+	type ContextTiers,
 	selectAgent,
 	setMode,
 } from "./options.js";
@@ -65,6 +69,7 @@ export class CopilotSessionBridge {
 	readonly subagents: CopilotSubagents;
 	private defaultModel = DEFAULT_MODEL;
 	private models: ProviderCatalog["models"] = [];
+	private contextTiers: ContextTiers = new Map();
 	private commands = new Set<string>();
 	private commandRefresh = 0;
 	private configuring = false;
@@ -99,6 +104,10 @@ export class CopilotSessionBridge {
 		}
 		const env = { ...launch.env, ...config.env };
 		const endpoint = configuredEndpoint(env);
+		const providerOptions = config.providerOptions ?? config.settings;
+		const contextTier = providerOptions[CONTEXT_OPTION];
+		if (contextTier != null && !isContextTier(contextTier))
+			throw new Error("Choose a supported Copilot context tier.");
 		this.defaultModel = endpoint?.id ?? DEFAULT_MODEL;
 		this.assertModeAllowed(config.mode);
 		const extensionSupport =
@@ -220,6 +229,14 @@ export class CopilotSessionBridge {
 		}
 		this.session = session;
 		this.models = await listModels(client, endpoint);
+		if (!endpoint) this.contextTiers = await readContextTiers(session);
+		if (isContextTier(contextTier)) {
+			const { modelId, contextTier: currentTier } =
+				await session.rpc.model.getCurrent();
+			const tiers = modelId ? this.contextTiers.get(modelId) : undefined;
+			if (modelId && tiers && contextTier !== (currentTier ?? tiers.preferred))
+				await this.switchContextTier(session, modelId, contextTier);
+		}
 		if (config.mode || !persistence || config.toolPolicy)
 			await setMode(session, config.mode ?? DEFAULT_MODE);
 		const agentOption =
@@ -227,7 +244,7 @@ export class CopilotSessionBridge {
 		if (typeof agentOption === "string")
 			await selectAgent(session, agentOption);
 
-		const state = await readConfig(session, this.models);
+		const state = await readConfig(session, this.models, this.contextTiers);
 		if (config.toolPolicy)
 			state.modes = state.modes.filter(({ id }) => id !== "allow-all");
 		const rewind = this.capabilities.includes("session.revert.both")
@@ -360,17 +377,32 @@ export class CopilotSessionBridge {
 		const session = this.requireSession();
 		this.assertModeAllowed(changes.mode);
 		const options = changes.providerOptions ?? changes.settings ?? {};
-		if (Object.keys(options).some((key) => key !== AGENT_OPTION))
+		if (
+			Object.keys(options).some(
+				(key) => key !== AGENT_OPTION && key !== CONTEXT_OPTION,
+			)
+		)
 			throw new Error("Unrecognized Copilot option.");
 		const agent = options[AGENT_OPTION];
+		const context = options[CONTEXT_OPTION];
+		if (context !== undefined && context !== null && !isContextTier(context))
+			throw new Error("Choose a supported Copilot context tier.");
 		if (agent !== undefined && agent !== null && typeof agent !== "string") {
 			throw new Error("Choose a Copilot agent by name.");
 		}
 		await this.stateRefresh;
 		this.configuring = true;
 		try {
-			if (changes.model !== undefined || changes.thinkingOption !== undefined) {
-				const current = await readConfig(session, this.models);
+			if (
+				changes.model !== undefined ||
+				changes.thinkingOption !== undefined ||
+				context !== undefined
+			) {
+				const current = await readConfig(
+					session,
+					this.models,
+					this.contextTiers,
+				);
 				const model =
 					changes.model === undefined
 						? (current.model ?? this.defaultModel)
@@ -381,15 +413,40 @@ export class CopilotSessionBridge {
 						? this.models.find(({ id }) => id === model)
 								?.defaultThinkingOptionId
 						: undefined);
-				if (changes.model === undefined && effort) {
+				const tiers = this.contextTiers.get(model);
+				const currentTier = current.providerOptions?.[CONTEXT_OPTION];
+				if (isContextTier(context) && !tiers)
+					throw new Error(
+						"The selected Copilot model has no context tier selector.",
+					);
+				if (
+					tiers &&
+					context !== undefined &&
+					(model !== current.model ||
+						changes.thinkingOption !== undefined ||
+						(context ?? tiers.preferred) !== currentTier)
+				) {
+					await this.switchContextTier(
+						session,
+						model,
+						context ?? tiers.preferred,
+						effort,
+					);
+				} else if (changes.model === undefined && effort) {
 					await session.rpc.model.setReasoningEffort({
 						reasoningEffort: effort,
 					});
-				} else {
-					await session.setModel(
-						model,
-						effort ? { reasoningEffort: effort } : undefined,
-					);
+				} else if (
+					changes.model !== undefined ||
+					changes.thinkingOption !== undefined
+				) {
+					await session.setModel(model, {
+						reasoningEffort: effort,
+						contextTier:
+							model === current.model && isContextTier(currentTier)
+								? currentTier
+								: undefined,
+					});
 				}
 			}
 			if (changes.mode !== undefined)
@@ -402,6 +459,27 @@ export class CopilotSessionBridge {
 				this.configuring = false;
 			}
 		}
+	}
+
+	private async switchContextTier(
+		session: CopilotSession,
+		modelId: string,
+		contextTier: "default" | "long_context",
+		reasoningEffort?: string,
+	) {
+		const result = await session.rpc.model.switchTo({
+			modelId,
+			contextTier,
+			reasoningEffort,
+		});
+		if (result.deferred) return;
+		if (
+			result.status !== "applied" ||
+			result.modelState?.contextTier !== contextTier
+		)
+			throw new Error(
+				result.message ?? "Copilot could not apply the context tier.",
+			);
 	}
 
 	async rewind(token: unknown, scope: "conversation" | "both" | "files") {
@@ -775,7 +853,11 @@ export class CopilotSessionBridge {
 	}
 
 	private async publishConfig() {
-		const config = await readConfig(this.requireSession(), this.models);
+		const config = await readConfig(
+			this.requireSession(),
+			this.models,
+			this.contextTiers,
+		);
 		if (this.input.config.toolPolicy)
 			config.modes = config.modes.filter(({ id }) => id !== "allow-all");
 		this.emit({
