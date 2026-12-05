@@ -45,55 +45,102 @@ export type OpenSession = Extract<ProviderInput, { type: "session.open" }>;
 type Prompt = Extract<ProviderInput, { type: "session.prompt" }>["prompt"];
 type ToolRow = Extract<ProviderTimelineItem, { type: "tool_call" }>;
 type TurnEnd = "completed" | "canceled" | "failed";
-const BUILTIN_COMMANDS = new Set([
+// Commands owned by Paseo's composer and workspace controls.
+const PASEO_COMMANDS = new Set([
 	"agent",
-	"blame",
-	"compact",
-	"context",
-	"env",
-	"list-dirs",
-	"mcp",
+	"allow-all",
 	"model",
-	"plan",
-	"review",
-	"session",
-	"skills",
-	"usage",
+	"permissions",
+	"rename",
 ]);
-const INSPECTION_COMMANDS: ReadonlyMap<
-	string,
-	{ description: string; fallback: string; actions: string[] }
-> = new Map([
+// These workflows publish or hand off the current session to GitHub.
+const HOSTED_COMMANDS = new Set(["remote", "share"]);
+
+type CommandEffect = Awaited<
+	ReturnType<CopilotSession["rpc"]["commands"]["invoke"]>
+>;
+type ObjectiveEffect = Extract<CommandEffect, { kind: "agent-prompt" }>;
+type CommandSubmission = {
+	message: MessageOptions;
+	objective?: ObjectiveEffect;
+};
+type RegisteredCommand = ProviderCommand & {
+	canonicalName: string;
+	schedulable: boolean;
+};
+
+type CommandRule = {
+	hint: string;
+	defaultArgs?: string;
+	validate: (args: string) => boolean;
+};
+const COMMAND_RULES = new Map<string, CommandRule>([
+	["cwd", { hint: "", validate: (args) => !args }],
 	[
 		"mcp",
 		{
-			description: "Inspect MCP servers",
-			fallback: "list",
-			actions: ["list", "show"],
+			hint: "[list|show [server]|enable <server>|disable <server>|reload]",
+			defaultArgs: "list",
+			validate: (args) =>
+				/^(?:list|reload|show(?:\s+\S+)?|(?:enable|disable)\s+\S+)$/u.test(
+					args,
+				),
 		},
 	],
 	[
 		"session",
 		{
-			description: "Inspect this Copilot session",
-			fallback: "info",
-			actions: ["info", "checkpoints", "files", "plan"],
+			hint: "[info|checkpoints|files|plan]",
+			defaultArgs: "info",
+			validate: (args) =>
+				/^(?:info|checkpoints|files|plan)(?:\s|$)/u.test(args),
 		},
 	],
 	[
-		"skills",
+		"sandbox",
 		{
-			description: "Inspect available skills",
-			fallback: "list",
-			actions: ["list", "info"],
+			hint: "[status|policy [command]|enable [session]|disable [session]]",
+			defaultArgs: "status",
+			validate: (args) =>
+				/^(?:status|policy(?:\s+.+)?|(?:enable|disable)(?: session)?)$/u.test(
+					args,
+				),
 		},
 	],
 ]);
+
+// SDK 2.0.7 exposes this host-only command RPC on the internal session surface.
+async function finalizeObjective(
+	session: CopilotSession,
+	effect: ObjectiveEffect,
+	outcome: "applied" | "cancelled",
+) {
+	const { internalRpc } = session as unknown as {
+		internalRpc: {
+			commands: {
+				finalizeInvocationEffect(input: {
+					effect: ObjectiveEffect;
+					outcome: "applied" | "cancelled";
+				}): Promise<{ success: boolean; error?: string }>;
+			};
+		};
+	};
+	const result = await internalRpc.commands.finalizeInvocationEffect({
+		effect,
+		outcome,
+	});
+	if (!result.success)
+		throw new Error(
+			result.error ?? "Copilot could not finalize the objective.",
+		);
+}
+
 type ActiveTurn = {
 	id: string;
 	clientMessageId: string;
 	admitted: boolean;
 	submitted: boolean;
+	waitForSessionIdle?: boolean;
 };
 
 export class CopilotSessionBridge {
@@ -114,7 +161,7 @@ export class CopilotSessionBridge {
 	private defaultModel = DEFAULT_MODEL;
 	private models: ProviderCatalog["models"] = [];
 	private contextTiers: ContextTiers = new Map();
-	private commands = new Set<string>();
+	private commands = new Map<string, RegisteredCommand>();
 	private commandRefresh = 0;
 	private configuring = false;
 	private stateRefresh?: Promise<void>;
@@ -290,7 +337,9 @@ export class CopilotSessionBridge {
 
 		const state = await readConfig(session, this.models, this.contextTiers);
 		if (config.toolPolicy)
-			state.modes = state.modes.filter(({ id }) => id !== "allow-all");
+			state.modes = state.modes.filter(
+				({ id }) => id !== "allow-all" && id !== "autopilot",
+			);
 		const rewind = this.capabilities.includes("session.revert.both")
 			? await session.rpc.history.listRewindPoints()
 			: undefined;
@@ -356,12 +405,28 @@ export class CopilotSessionBridge {
 		if (!steering && (original || this.stopping)) {
 			throw new Error("The previous Copilot turn has not settled.");
 		}
-		const message =
-			prompt.input.type === "command"
-				? await this.invokeCommand(prompt.clientMessageId, prompt.input)
-				: toMessageOptions(prompt);
-		if (!message) return;
+		const command = prompt.input.type === "command" ? prompt.input : undefined;
+		const fleet =
+			command && this.commands.get(command.name)?.canonicalName === "fleet";
+		if (command && steering)
+			throw new Error("Send Copilot commands after the active turn.");
+		const submission = command
+			? fleet
+				? undefined
+				: await this.invokeCommand(prompt.clientMessageId, command)
+			: { message: toMessageOptions(prompt) };
+		if (!fleet && !submission) {
+			this.emit({
+				type: "session.prompt_result",
+				sessionId: this.input.sessionId,
+				clientMessageId: prompt.clientMessageId,
+				result: { type: "completed" },
+			});
+			return;
+		}
 		const turn = original ?? this.startTurn(prompt.clientMessageId);
+		if (!steering)
+			turn.waitForSessionIdle = Boolean(fleet || submission?.objective);
 		// Copilot can hold the initial send until extension approval. Admit it in
 		// Paseo first so the chat opens and the user can answer the request.
 		if (
@@ -373,8 +438,25 @@ export class CopilotSessionBridge {
 			this.admitTurn(turn);
 		}
 		try {
-			await session.send(message);
+			if (fleet) {
+				const result = await session.rpc.fleet.start({
+					prompt: command.arguments || undefined,
+				});
+				if (!result.started) throw new Error("Copilot could not start Fleet.");
+			} else if (submission) {
+				await session.send(submission.message);
+				if (submission.objective)
+					await finalizeObjective(session, submission.objective, "applied");
+			}
 		} catch (error) {
+			if (submission?.objective) {
+				await finalizeObjective(
+					session,
+					submission.objective,
+					"cancelled",
+				).catch(() => {});
+				this.refreshConfig();
+			}
 			if (!steering && this.active === turn) {
 				if (this.stopping) this.finishTurn("canceled");
 				else this.finishTurn("failed", error);
@@ -383,6 +465,7 @@ export class CopilotSessionBridge {
 			throw error;
 		}
 		if (!steering) {
+			if (submission?.objective) this.refreshConfig();
 			turn.submitted = true;
 			this.admitTurn(turn);
 			return;
@@ -569,11 +652,13 @@ export class CopilotSessionBridge {
 		)
 			return false;
 		const { rpc } = this.requireSession();
-		const [{ tasks }, queue] = await Promise.all([
+		const [{ tasks }, queue, schedules] = await Promise.all([
 			rpc.tasks.list(),
 			rpc.queue.pendingItems(),
+			rpc.schedule.list(),
 		]);
 		return (
+			!schedules.entries.length &&
 			!queue.items.length &&
 			!queue.steeringMessages.length &&
 			!tasks.some((task) => task.status === "running" || task.status === "idle")
@@ -619,8 +704,11 @@ export class CopilotSessionBridge {
 	private assertModeAllowed(mode: string | null | undefined) {
 		if (typeof mode === "string" && !MODES.some((option) => option.id === mode))
 			throw new Error(`Unknown Copilot mode: ${mode}`);
-		if (this.input.config.toolPolicy && mode === "allow-all") {
-			throw new Error("Allow All cannot run with an exact MCP tool policy.");
+		if (
+			this.input.config.toolPolicy &&
+			(mode === "allow-all" || mode === "autopilot")
+		) {
+			throw new Error("This mode cannot run with an exact MCP tool policy.");
 		}
 	}
 
@@ -739,32 +827,54 @@ export class CopilotSessionBridge {
 
 	private async readCommands(
 		session: CopilotSession,
-	): Promise<ProviderCommand[]> {
+	): Promise<RegisteredCommand[]> {
 		if (!this.capabilities.includes("prompt.command")) return [];
 		const { commands } = await session.rpc.commands.list({
 			includeClientCommands: true,
 		});
-		const supported = commands.filter(
-			(command) =>
-				command.kind === "skill" ||
-				command.kind === "client" ||
-				BUILTIN_COMMANDS.has(command.name),
-		);
-		return supported.map((command) => {
-			const inspection = INSPECTION_COMMANDS.get(command.name);
-			return {
-				name: command.name,
-				description: inspection?.description ?? command.description,
-				argumentHint: inspection
-					? `[${inspection.actions.join("|")}]`
-					: command.input?.hint,
-				kind: command.kind === "skill" ? "skill" : "command",
-			};
+		return commands.flatMap((command) => {
+			if (
+				command.kind === "builtin" &&
+				(PASEO_COMMANDS.has(command.name) ||
+					HOSTED_COMMANDS.has(command.name) ||
+					(this.input.config.toolPolicy &&
+						[
+							"add-dir",
+							"autopilot",
+							"plugin",
+							"reset-allowed-tools",
+							"skills",
+							"mcp",
+							"sandbox",
+						].includes(command.name)))
+			)
+				return [];
+			const rule =
+				command.kind === "builtin"
+					? COMMAND_RULES.get(command.name)
+					: undefined;
+			return [command.name, ...(command.aliases ?? [])].map((name) => ({
+				name,
+				canonicalName: command.name,
+				schedulable: command.schedulable === true || command.kind === "skill",
+				description: command.description,
+				argumentHint:
+					command.name === "after" || command.name === "every"
+						? `[${command.input?.hint ?? "<time> <prompt>"}|list|cancel <id>]`
+						: (rule?.hint ?? command.input?.hint),
+				kind:
+					command.kind === "skill" ? ("skill" as const) : ("command" as const),
+			}));
 		});
 	}
 
-	private publishCommands(commands: ProviderCommand[]) {
-		this.commands = new Set(commands.map(({ name }) => name));
+	private publishCommands(registered: RegisteredCommand[]) {
+		this.commands = new Map(
+			registered.map((command) => [command.name, command]),
+		);
+		const commands = registered.map(
+			({ canonicalName: _, schedulable: _schedulable, ...command }) => command,
+		);
 		this.emit({
 			type: "session.commands",
 			sessionId: this.input.sessionId,
@@ -785,39 +895,75 @@ export class CopilotSessionBridge {
 	private async invokeCommand(
 		clientMessageId: string,
 		input: Extract<Prompt["input"], { type: "command" }>,
-	): Promise<MessageOptions | undefined> {
-		if (!this.commands.has(input.name))
+	): Promise<CommandSubmission | undefined> {
+		const name = this.commands.get(input.name)?.canonicalName;
+		if (!name)
 			throw new Error(`Copilot command /${input.name} is unavailable.`);
 		const session = this.requireSession();
-		const inspection = INSPECTION_COMMANDS.get(input.name);
-		const args = input.arguments.trim() || inspection?.fallback;
-		if (
-			inspection &&
-			args &&
-			!inspection.actions.includes(args.split(/\s+/, 1)[0])
-		)
+		const rule = COMMAND_RULES.get(name);
+		const args = input.arguments.trim() || rule?.defaultArgs;
+		if (name === "after" || name === "every") {
+			if (!args || args === "list") {
+				const { entries } = await session.rpc.schedule.list();
+				this.commandNotice(
+					entries
+						.map(
+							(entry) =>
+								`#${entry.id} · ${entry.nextRunAt} · ${entry.displayPrompt ?? entry.prompt}`,
+						)
+						.join("\n") || "No Copilot prompts are scheduled.",
+				);
+				return;
+			}
+			const cancellation = /^cancel\s+#?(\d+)$/u.exec(args);
+			if (cancellation) {
+				const id = Number(cancellation[1]);
+				const { entry } = await session.rpc.schedule.stop({ id });
+				if (!entry) throw new Error(`No Copilot schedule #${id} was found.`);
+				this.commandNotice(`Cancelled Copilot schedule #${id}.`);
+				return;
+			}
+		}
+		if (rule && !rule.validate(args ?? ""))
 			throw new Error(
-				`Use /${input.name} with ${inspection.actions.join(", ")}.`,
+				rule.hint
+					? `Usage: /${input.name} ${rule.hint}`
+					: `Usage: /${input.name}`,
 			);
 		let result =
-			input.name === "compact"
-				? await session.rpc.history
-						.compact({
-							trigger: "manual",
-							customInstructions: input.arguments || undefined,
-						})
-						.then((result) => {
-							if (!result.success)
-								throw new Error("Copilot did not compact this session.");
+			name === "mcp" && args === "reload"
+				? await session.rpc.customizations
+						.reload()
+						.then(({ errors, warnings }) => {
+							if (errors.length) throw new Error(errors.join("\n"));
+							this.refreshCommands();
 							return {
-								kind: "completed" as const,
-								message: `Freed ${result.tokensRemoved.toLocaleString("en-US")} context tokens.`,
+								kind: "text" as const,
+								text: [
+									"Copilot session configuration reloaded.",
+									...warnings,
+								].join("\n"),
+								runtimeSettingsChanged: true,
 							};
 						})
-				: await session.rpc.commands.invoke({
-						name: input.name,
-						input: args,
-					});
+				: name === "compact"
+					? await session.rpc.history
+							.compact({
+								trigger: "manual",
+								customInstructions: input.arguments || undefined,
+							})
+							.then((result) => {
+								if (!result.success)
+									throw new Error("Copilot did not compact this session.");
+								return {
+									kind: "completed" as const,
+									message: `Freed ${result.tokensRemoved.toLocaleString("en-US")} context tokens.`,
+								};
+							})
+					: await session.rpc.commands.invoke({
+							name,
+							input: args,
+						});
 		while (result.kind === "select-subcommand") {
 			if (!result.options.length)
 				throw new Error("Copilot did not offer any command choices.");
@@ -835,16 +981,15 @@ export class CopilotSessionBridge {
 		}
 		switch (result.kind) {
 			case "agent-prompt":
-				if (result.reservationToken)
-					throw new Error(
-						"This Copilot command requires its native terminal interface.",
-					);
 				if (result.notice) this.commandNotice(result.notice);
 				return {
-					prompt: result.prompt,
-					displayPrompt: result.displayPrompt,
-					agentMode: result.mode,
-					clientTurnId: clientMessageId,
+					message: {
+						prompt: result.prompt,
+						displayPrompt: result.displayPrompt,
+						agentMode: result.mode,
+						clientTurnId: clientMessageId,
+					},
+					objective: result.reservationToken ? result : undefined,
 				};
 			case "set-model":
 				await this.configure({
@@ -854,14 +999,15 @@ export class CopilotSessionBridge {
 				if (result.warning) this.commandNotice(result.warning);
 				break;
 			case "completed":
-				if (input.name === "plan" && "mode" in result && result.mode === "plan")
+				if (name === "plan" && "mode" in result && result.mode === "plan")
 					await setMode(session, "plan");
 				if (result.message) this.commandNotice(result.message);
 				await this.publishConfig();
 				break;
 			case "text":
 				this.commandNotice(result.text);
-				if (result.runtimeSettingsChanged) await this.publishConfig();
+				if (result.runtimeSettingsChanged || name === "reset-allowed-tools")
+					await this.publishConfig();
 				break;
 			case "add-timeline-entry":
 				this.commandNotice(
@@ -898,11 +1044,34 @@ export class CopilotSessionBridge {
 				break;
 			}
 		}
-		this.emit({
-			type: "session.prompt_result",
-			sessionId: this.input.sessionId,
-			clientMessageId,
-			result: { type: "completed" },
+	}
+
+	private async handleQueuedCommand(
+		data: Extract<SessionEvent, { type: "command.queued" }>["data"],
+	) {
+		const session = this.requireSession();
+		const match = /^\/(\S+)(?:\s+([\s\S]*))?$/u.exec(data.command);
+		let handled = false;
+		try {
+			if (data.scheduled && match && this.commands.get(match[1])?.schedulable) {
+				const submission = await this.invokeCommand(randomUUID(), {
+					type: "command",
+					name: match[1],
+					arguments: match[2] ?? "",
+				});
+				if (submission) {
+					await session.send(submission.message);
+				}
+				handled = true;
+			}
+		} catch (error) {
+			this.commandNotice(
+				`Scheduled Copilot command failed: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+		await session.rpc.commands.respondToQueuedCommand({
+			requestId: data.requestId,
+			result: { handled },
 		});
 	}
 
@@ -921,7 +1090,9 @@ export class CopilotSessionBridge {
 			this.contextTiers,
 		);
 		if (this.input.config.toolPolicy)
-			config.modes = config.modes.filter(({ id }) => id !== "allow-all");
+			config.modes = config.modes.filter(
+				({ id }) => id !== "allow-all" && id !== "autopilot",
+			);
 		this.emit({
 			type: "session.config",
 			sessionId: this.input.sessionId,
@@ -1008,8 +1179,18 @@ export class CopilotSessionBridge {
 
 	private handleEvent(event: SessionEvent, replay = false) {
 		switch (event.type) {
+			case "command.queued":
+				if (!replay && !event.agentId)
+					void this.handleQueuedCommand(event.data).catch((error: unknown) => {
+						if (!this.closing)
+							this.commandNotice(
+								`Could not acknowledge Copilot's queued command: ${String(error)}`,
+							);
+					});
+				break;
 			case "user.message": {
-				const { clientTurnId, delivery, content, messageId } = event.data;
+				const { clientTurnId, delivery, content, messageId, source } =
+					event.data;
 				if (
 					!replay &&
 					!event.agentId &&
@@ -1020,6 +1201,14 @@ export class CopilotSessionBridge {
 						this.finishTurn("completed");
 					if (!this.active) this.startTurn(clientTurnId).submitted = true;
 				}
+				if (
+					!replay &&
+					!event.agentId &&
+					!this.active &&
+					delivery !== "steering" &&
+					source?.startsWith("schedule-")
+				)
+					this.startTurn(messageId ?? event.id).submitted = true;
 				this.publish(
 					{
 						type: "user_message",
@@ -1205,7 +1394,14 @@ export class CopilotSessionBridge {
 					event,
 				);
 				break;
+			case "session.idle":
 			case "assistant.idle":
+				// Fleet and objectives include associated background work.
+				if (
+					(event.type === "session.idle") !==
+					Boolean(this.active?.waitForSessionIdle)
+				)
+					break;
 				if (!replay && !event.agentId)
 					this.finishTurn(
 						this.stopping || event.data.aborted ? "canceled" : "completed",

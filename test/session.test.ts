@@ -25,6 +25,8 @@ async function setup({
 	submit = async () => "message-id",
 	clearQueue = async () => {},
 	contextTier,
+	finalizeObjective = async () => ({ success: true }),
+	listSchedules = async () => ({ entries: [] }),
 }: {
 	nativeSessionId?: string;
 	enableExtensions?: boolean;
@@ -35,6 +37,11 @@ async function setup({
 	submit?: () => Promise<string>;
 	clearQueue?: () => Promise<void>;
 	contextTier?: "default" | "long_context";
+	finalizeObjective?: (input: {
+		effect: unknown;
+		outcome: "applied" | "cancelled";
+	}) => Promise<{ success: boolean }>;
+	listSchedules?: CopilotSession["rpc"]["schedule"]["list"];
 } = {}) {
 	const events: ProviderEvent[] = [];
 	const sent: MessageOptions[] = [];
@@ -42,9 +49,15 @@ async function setup({
 	let receive = (_event: SessionEvent) => {};
 	let activeTier = "default";
 	const nativeSession = {
+		internalRpc: { commands: { finalizeInvocationEffect: finalizeObjective } },
 		rpc: {
 			commands: { list: readCommands, invoke: invokeCommand },
-			queue: { clear: clearQueue },
+			queue: {
+				clear: clearQueue,
+				pendingItems: async () => ({ items: [], steeringMessages: [] }),
+			},
+			schedule: { list: listSchedules },
+			tasks: { list: async () => ({ tasks: [] }) },
 			model: {
 				getCurrent: async () => ({
 					modelId: contextTier ? "test-model" : "auto",
@@ -395,9 +408,107 @@ test("lists and runs Copilot inspection commands without submitting a model prom
 	await assert.rejects(
 		bridge.prompt({
 			...command,
-			input: { type: "command", name: "mcp", arguments: "reload" },
+			input: { type: "command", name: "mcp", arguments: "install" },
 		}),
-		/Use \/mcp with list, show/,
+		/Usage: \/mcp/,
 	);
 	assert.deepEqual(calls, ["mcp list"]);
+});
+
+test("goal alias submits the objective once and finalizes the SDK reservation", async () => {
+	const effect = {
+		kind: "agent-prompt",
+		prompt: "Complete the objective",
+		displayPrompt: "Objective",
+		mode: "autopilot",
+		reservationToken: "reservation",
+	} as const;
+	const { bridge, events, sent, receive } = await setup({
+		readCommands: async () => ({
+			commands: [
+				{
+					name: "autopilot",
+					aliases: ["goal"],
+					kind: "builtin",
+					description: "",
+					allowDuringAgentExecution: false,
+				},
+				{
+					name: "model",
+					aliases: ["models"],
+					kind: "builtin",
+					description: "",
+					allowDuringAgentExecution: false,
+				},
+			],
+		}),
+		invokeCommand: async (request) => {
+			assert.deepEqual(request, { name: "autopilot", input: "Objective" });
+			return effect;
+		},
+		finalizeObjective: async (request) => {
+			assert.equal(sent.length, 1);
+			assert.deepEqual(request, { effect, outcome: "applied" });
+			return { success: true };
+		},
+	});
+	const listed = events.find((event) => event.type === "session.commands");
+	assert.deepEqual(
+		listed?.commands.map(({ name }) => name),
+		["autopilot", "goal"],
+	);
+	await bridge.prompt({
+		clientMessageId: "objective",
+		delivery: "auto",
+		input: { type: "command", name: "goal", arguments: "Objective" },
+	});
+	assert.deepEqual(sent, [
+		{
+			prompt: effect.prompt,
+			displayPrompt: effect.displayPrompt,
+			agentMode: "autopilot",
+			clientTurnId: "objective",
+		},
+	]);
+	receive({ type: "assistant.idle", data: {} } as SessionEvent);
+	const states = () =>
+		events.flatMap((event) =>
+			event.type === "session.turn" ? [event.state] : [],
+		);
+	assert.deepEqual(states(), ["started"]);
+	receive({ type: "session.idle", data: {} } as SessionEvent);
+	assert.deepEqual(states(), ["started", "completed"]);
+});
+
+test("scheduled prompts retain the runtime and open a Paseo turn when they fire", async () => {
+	const { bridge, events, receive } = await setup({
+		listSchedules: async () => ({
+			entries: [
+				{
+					id: 1,
+					prompt: "Check progress",
+					recurring: false,
+					nextRunAt: "2030-01-01T00:00:00Z",
+				},
+			],
+		}),
+	});
+	assert.equal(await bridge.canStopRuntime(), false);
+	receive({
+		type: "user.message",
+		id: "native-event",
+		data: {
+			source: "schedule-1",
+			delivery: "idle",
+			content: "[Scheduled prompt #1]\nCheck progress",
+		},
+	} as SessionEvent);
+	receive({ type: "assistant.idle", data: {} } as SessionEvent);
+	assert.deepEqual(
+		events.flatMap((event) =>
+			event.type === "session.turn" ? [event.state] : [],
+		),
+		["started", "completed"],
+	);
+	assert.ok(!events.some((event) => event.type === "session.prompt_result"));
 });

@@ -64,6 +64,7 @@ export async function readContextTiers(
 export const MODES = [
 	{ id: DEFAULT_MODE, label: "Agent" },
 	{ id: "plan", label: "Plan" },
+	{ id: "autopilot", label: "Autopilot" },
 	{ id: "allow-all", label: "Allow All", isUnattended: true },
 ] satisfies ProviderMode[];
 
@@ -162,8 +163,8 @@ export async function readConfig(
 		? qualifiedModel
 		: model.modelId;
 	const mode =
-		nativeMode === "plan"
-			? "plan"
+		nativeMode === "plan" || nativeMode === "autopilot"
+			? nativeMode
 			: permission.mode === "allow-all"
 				? "allow-all"
 				: DEFAULT_MODE;
@@ -213,7 +214,7 @@ export async function readConfig(
 }
 
 export async function setMode(session: CopilotSession, mode: string) {
-	const native = mode === "plan" ? "plan" : "interactive";
+	const native = mode === "plan" || mode === "autopilot" ? mode : "interactive";
 	const permissions = mode === "allow-all" ? "allow-all" : "manual";
 	if (permissions === "manual") await setPermissions(session, permissions);
 	if ((await session.rpc.mode.get()) !== native) {
