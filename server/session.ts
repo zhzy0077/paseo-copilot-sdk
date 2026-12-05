@@ -45,6 +45,50 @@ export type OpenSession = Extract<ProviderInput, { type: "session.open" }>;
 type Prompt = Extract<ProviderInput, { type: "session.prompt" }>["prompt"];
 type ToolRow = Extract<ProviderTimelineItem, { type: "tool_call" }>;
 type TurnEnd = "completed" | "canceled" | "failed";
+const BUILTIN_COMMANDS = new Set([
+	"agent",
+	"blame",
+	"compact",
+	"context",
+	"env",
+	"list-dirs",
+	"mcp",
+	"model",
+	"plan",
+	"review",
+	"session",
+	"skills",
+	"usage",
+]);
+const INSPECTION_COMMANDS: ReadonlyMap<
+	string,
+	{ description: string; fallback: string; actions: string[] }
+> = new Map([
+	[
+		"mcp",
+		{
+			description: "Inspect MCP servers",
+			fallback: "list",
+			actions: ["list", "show"],
+		},
+	],
+	[
+		"session",
+		{
+			description: "Inspect this Copilot session",
+			fallback: "info",
+			actions: ["info", "checkpoints", "files", "plan"],
+		},
+	],
+	[
+		"skills",
+		{
+			description: "Inspect available skills",
+			fallback: "list",
+			actions: ["list", "info"],
+		},
+	],
+]);
 type ActiveTurn = {
 	id: string;
 	clientMessageId: string;
@@ -704,14 +748,19 @@ export class CopilotSessionBridge {
 			(command) =>
 				command.kind === "skill" ||
 				command.kind === "client" ||
-				["compact", "plan", "agent", "model"].includes(command.name),
+				BUILTIN_COMMANDS.has(command.name),
 		);
-		return supported.map((command) => ({
-			name: command.name,
-			description: command.description,
-			argumentHint: command.input?.hint,
-			kind: command.kind === "skill" ? "skill" : "command",
-		}));
+		return supported.map((command) => {
+			const inspection = INSPECTION_COMMANDS.get(command.name);
+			return {
+				name: command.name,
+				description: inspection?.description ?? command.description,
+				argumentHint: inspection
+					? `[${inspection.actions.join("|")}]`
+					: command.input?.hint,
+				kind: command.kind === "skill" ? "skill" : "command",
+			};
+		});
 	}
 
 	private publishCommands(commands: ProviderCommand[]) {
@@ -740,6 +789,16 @@ export class CopilotSessionBridge {
 		if (!this.commands.has(input.name))
 			throw new Error(`Copilot command /${input.name} is unavailable.`);
 		const session = this.requireSession();
+		const inspection = INSPECTION_COMMANDS.get(input.name);
+		const args = input.arguments.trim() || inspection?.fallback;
+		if (
+			inspection &&
+			args &&
+			!inspection.actions.includes(args.split(/\s+/, 1)[0])
+		)
+			throw new Error(
+				`Use /${input.name} with ${inspection.actions.join(", ")}.`,
+			);
 		let result =
 			input.name === "compact"
 				? await session.rpc.history
@@ -757,7 +816,7 @@ export class CopilotSessionBridge {
 						})
 				: await session.rpc.commands.invoke({
 						name: input.name,
-						input: input.arguments || undefined,
+						input: args,
 					});
 		while (result.kind === "select-subcommand") {
 			if (!result.options.length)
@@ -780,6 +839,7 @@ export class CopilotSessionBridge {
 					throw new Error(
 						"This Copilot command requires its native terminal interface.",
 					);
+				if (result.notice) this.commandNotice(result.notice);
 				return {
 					prompt: result.prompt,
 					displayPrompt: result.displayPrompt,
@@ -794,6 +854,8 @@ export class CopilotSessionBridge {
 				if (result.warning) this.commandNotice(result.warning);
 				break;
 			case "completed":
+				if (input.name === "plan" && "mode" in result && result.mode === "plan")
+					await setMode(session, "plan");
 				if (result.message) this.commandNotice(result.message);
 				await this.publishConfig();
 				break;

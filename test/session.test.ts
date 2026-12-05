@@ -7,6 +7,7 @@ import type {
 } from "@getpaseo/plugin/server/provider";
 import type {
 	CopilotClient,
+	CopilotSession,
 	CreateSessionOptions,
 	MessageOptions,
 	SessionEvent,
@@ -20,13 +21,17 @@ async function setup({
 	nativeSessionId,
 	enableExtensions = false,
 	readCommands = async () => ({ commands: [] }),
+	invokeCommand = async () => ({ kind: "completed" }),
 	submit = async () => "message-id",
 	clearQueue = async () => {},
 	contextTier,
 }: {
 	nativeSessionId?: string;
 	enableExtensions?: boolean;
-	readCommands?: () => Promise<{ commands: [] }>;
+	readCommands?: () => Promise<
+		Awaited<ReturnType<CopilotSession["rpc"]["commands"]["list"]>>
+	>;
+	invokeCommand?: CopilotSession["rpc"]["commands"]["invoke"];
 	submit?: () => Promise<string>;
 	clearQueue?: () => Promise<void>;
 	contextTier?: "default" | "long_context";
@@ -38,7 +43,7 @@ async function setup({
 	let activeTier = "default";
 	const nativeSession = {
 		rpc: {
-			commands: { list: readCommands },
+			commands: { list: readCommands, invoke: invokeCommand },
 			queue: { clear: clearQueue },
 			model: {
 				getCurrent: async () => ({
@@ -349,4 +354,50 @@ test("a steer promoted by Copilot to a follow-up is displayed without resending"
 		sent.filter(({ clientTurnId }) => clientTurnId === "revision").length,
 		1,
 	);
+});
+
+test("lists and runs Copilot inspection commands without submitting a model prompt", async () => {
+	const calls: string[] = [];
+	const { bridge, events, sent } = await setup({
+		readCommands: async () => ({
+			commands: ["context", "mcp", "remote"].map((name) => ({
+				name,
+				description: name,
+				kind: "builtin",
+				allowDuringAgentExecution: false,
+			})),
+		}),
+		invokeCommand: async ({ name, input }) => {
+			calls.push([name, input].filter(Boolean).join(" "));
+			return { kind: "text", text: "No MCP servers configured." };
+		},
+	});
+	const listed = events.find((event) => event.type === "session.commands");
+	assert.deepEqual(
+		listed?.commands.map(({ name }) => name),
+		["context", "mcp"],
+	);
+	const command: Prompt = {
+		clientMessageId: "command",
+		delivery: "auto",
+		input: { type: "command", name: "mcp", arguments: "" },
+	};
+	await bridge.prompt(command);
+	assert.deepEqual(calls, ["mcp list"]);
+	assert.deepEqual(sent, []);
+	assert.ok(
+		events.some(
+			(event) =>
+				event.type === "session.prompt_result" &&
+				event.result.type === "completed",
+		),
+	);
+	await assert.rejects(
+		bridge.prompt({
+			...command,
+			input: { type: "command", name: "mcp", arguments: "reload" },
+		}),
+		/Use \/mcp with list, show/,
+	);
+	assert.deepEqual(calls, ["mcp list"]);
 });
