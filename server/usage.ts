@@ -1,6 +1,12 @@
 import { createHash } from "node:crypto";
 import type { ProviderLaunch } from "@getpaseo/plugin/server/provider";
-import type { UsageSourceRegistration } from "@getpaseo/plugin/server/usage";
+import {
+	type UsageDetail,
+	type UsageReport,
+	type UsageSourceRegistration,
+	windowFromUsedPct,
+} from "@getpaseo/plugin/server/usage";
+import type { CopilotClient } from "@microsoft/copilot-sdk";
 import { z } from "zod";
 import { connectSdk } from "./sdk.js";
 
@@ -11,6 +17,59 @@ function accountKey(host: string | undefined, login: string) {
 	return createHash("sha256")
 		.update(JSON.stringify([host ?? "github.com", login.toLowerCase()]))
 		.digest("hex");
+}
+
+type CurrentAuth = NonNullable<
+	Awaited<
+		ReturnType<CopilotClient["rpc"]["account"]["getCurrentAuth"]>
+	>["authInfo"]
+>;
+type CopilotUser = NonNullable<
+	Extract<CurrentAuth, { copilotUser?: unknown }>["copilotUser"]
+>;
+
+function usedPct(remainingPct: number) {
+	return Math.max(0, Math.min(100, 100 - remainingPct));
+}
+
+export function reportCopilotUsage(user: CopilotUser): UsageReport {
+	const reset = user.quota_reset_date;
+	const details: UsageDetail[] = reset
+		? [{ id: "reset", label: "Quota reset", value: reset }]
+		: [];
+	const premium = user.quota_snapshots?.premium_interactions;
+	const windows = [];
+	if (premium && !premium.unlimited && premium.entitlement !== -1) {
+		if (
+			typeof premium.percent_remaining === "number" &&
+			Number.isFinite(premium.percent_remaining)
+		) {
+			windows.push(
+				windowFromUsedPct({
+					id: "premium_interactions",
+					label: "Premium requests",
+					utilizationPct: usedPct(premium.percent_remaining),
+					resetsAt: user.quota_reset_date_utc || reset,
+				}),
+			);
+		}
+		if (
+			typeof premium.remaining === "number" &&
+			typeof premium.entitlement === "number"
+		) {
+			details.push({
+				id: "premium_remaining",
+				label: "Premium requests remaining",
+				value: `${Math.max(0, premium.remaining)} / ${premium.entitlement}`,
+			});
+		}
+	}
+	return {
+		status: "available",
+		planLabel: user.copilot_plan || undefined,
+		windows,
+		details,
+	};
 }
 
 export function createUsageSource(): UsageSourceRegistration {
@@ -78,6 +137,14 @@ export function createUsageSource(): UsageSourceRegistration {
 						},
 					};
 				}
+				const { authInfo } = await client.rpc.account.getCurrentAuth();
+				const user =
+					authInfo && "copilotUser" in authInfo
+						? authInfo.copilotUser
+						: undefined;
+				if (user) return reportCopilotUsage(user);
+
+				// Some SDK snapshots expose their observation time as resetDate.
 				const { quotaSnapshots } = await client.rpc.account.getQuota({});
 				const windows = Object.entries(quotaSnapshots).flatMap(
 					([id, quota]) => {
@@ -87,29 +154,28 @@ export function createUsageSource(): UsageSourceRegistration {
 							!Number.isFinite(quota.remainingPercentage)
 						)
 							return [];
-						const label = id.replaceAll("_", " ");
 						return [
-							{
+							windowFromUsedPct({
 								id,
-								label: label.charAt(0).toUpperCase() + label.slice(1),
-								summary: id === "premium_interactions",
-								remainingPct: quota.remainingPercentage,
-								usedPct: 100 - quota.remainingPercentage,
-								resetsAt: quota.resetDate,
-							},
+								label:
+									id === "premium_interactions"
+										? "Premium requests"
+										: id.replaceAll("_", " "),
+								utilizationPct: usedPct(quota.remainingPercentage),
+							}),
 						];
 					},
 				);
-				if (!windows.length) {
-					return {
-						status: "unavailable",
-						problem: {
-							kind: "no_quota",
-							detail: "Copilot did not report a finite quota for this account.",
-						},
-					};
-				}
-				return { status: "available", windows };
+				return windows.length
+					? { status: "available", windows }
+					: {
+							status: "unavailable",
+							problem: {
+								kind: "no_quota",
+								detail:
+									"Copilot did not report a finite quota for this account.",
+							},
+						};
 			} finally {
 				await client.stop();
 			}
