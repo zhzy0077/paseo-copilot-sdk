@@ -45,6 +45,7 @@ import {
 export type OpenSession = Extract<ProviderInput, { type: "session.open" }>;
 type Prompt = Extract<ProviderInput, { type: "session.prompt" }>["prompt"];
 type ToolRow = Extract<ProviderTimelineItem, { type: "tool_call" }>;
+type TodoList = Extract<ProviderTimelineItem, { type: "todo" }>;
 type TurnEnd = "completed" | "canceled" | "failed";
 // Commands owned by Paseo's composer and workspace controls.
 const PASEO_COMMANDS = new Set([
@@ -171,6 +172,9 @@ export class CopilotSessionBridge {
 	private turnUsage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
 	private readonly texts = new Map<string, string>();
 	private readonly tools = new Map<string, ToolRow>();
+	private todoSnapshot?: string;
+	private todoRefreshPending = false;
+	private todoRefresh?: Promise<void>;
 
 	constructor(
 		private readonly input: OpenSession,
@@ -394,6 +398,10 @@ export class CopilotSessionBridge {
 		this.texts.clear();
 		this.tools.clear();
 		this.unsubscribe = session.on((event) => this.handleEvent(event));
+		// Publish the current SQL state as part of history restoration. The
+		// change signal is ephemeral and cannot be reconstructed from replay.
+		if (!persistence) this.todoSnapshot = "[]";
+		await this.refreshTodos();
 		this.emit({ type: "session.ready", sessionId, requestId });
 		if (extensions.enabled && this.capabilities.includes("prompt.command"))
 			this.refreshCommands();
@@ -1213,8 +1221,64 @@ export class CopilotSessionBridge {
 		});
 	}
 
+	private refreshTodos(): Promise<void> {
+		this.todoRefreshPending = true;
+		this.todoRefresh ??= Promise.resolve().then(async () => {
+			try {
+				const session = this.session;
+				if (!session) return;
+				while (this.todoRefreshPending && !this.closing) {
+					this.todoRefreshPending = false;
+					try {
+						const { rows } = await session.rpc.plan.readSqlTodos();
+						const items = rows.flatMap<TodoList["items"][number]>((row) => {
+							const text =
+								row.title?.trim() || row.description?.trim() || row.id?.trim();
+							if (!text) return [];
+							const status =
+								row.status === "done"
+									? "completed"
+									: row.status === "in_progress"
+										? "in_progress"
+										: "pending";
+							return [
+								{
+									id: row.id,
+									text: row.status === "blocked" ? `${text} (blocked)` : text,
+									status,
+									completed: status === "completed",
+								},
+							];
+						});
+						const snapshot = JSON.stringify(items);
+						if (this.closing || snapshot === this.todoSnapshot) continue;
+						this.todoSnapshot = snapshot;
+						this.emit({
+							type: "timeline.item",
+							sessionId: this.input.sessionId,
+							item: {
+								type: "todo",
+								id: `copilot-todos:${session.sessionId}`,
+								items,
+							},
+						});
+					} catch (error) {
+						if (!this.closing)
+							console.warn("Could not read Copilot tasks.", error);
+					}
+				}
+			} finally {
+				this.todoRefresh = undefined;
+			}
+		});
+		return this.todoRefresh;
+	}
+
 	private handleEvent(event: SessionEvent, replay = false) {
 		switch (event.type) {
+			case "session.todos_changed":
+				if (!replay && !this.closing) void this.refreshTodos();
+				break;
 			case "command.queued":
 				if (!replay && !event.agentId)
 					void this.handleQueuedCommand(event.data).catch((error: unknown) => {

@@ -28,6 +28,7 @@ async function setup({
 	contextTier,
 	finalizeObjective = async () => ({ success: true }),
 	listSchedules = async () => ({ entries: [] }),
+	readTodos = async () => ({ rows: [] }),
 	config,
 	permissionCapabilities = { assistedApproval: true, bypassPermissions: true },
 }: {
@@ -45,6 +46,7 @@ async function setup({
 		outcome: "applied" | "cancelled";
 	}) => Promise<{ success: boolean }>;
 	listSchedules?: CopilotSession["rpc"]["schedule"]["list"];
+	readTodos?: CopilotSession["rpc"]["plan"]["readSqlTodos"];
 	config?: Partial<OpenConfig>;
 	permissionCapabilities?: Awaited<
 		ReturnType<CopilotSession["rpc"]["permissions"]["getCapabilities"]>
@@ -69,6 +71,7 @@ async function setup({
 				pendingItems: async () => ({ items: [], steeringMessages: [] }),
 			},
 			schedule: { list: listSchedules },
+			plan: { readSqlTodos: readTodos },
 			tasks: { list: async () => ({ tasks: [] }) },
 			model: {
 				getCurrent: async () => ({
@@ -654,6 +657,81 @@ test("goal alias submits the objective once and finalizes the SDK reservation", 
 	assert.deepEqual(states(), ["started"]);
 	receive({ type: "session.idle", data: {} } as SessionEvent);
 	assert.deepEqual(states(), ["started", "completed"]);
+});
+
+test("rehydrates Copilot tasks, follows concurrent updates, and clears removed tasks", async () => {
+	const rows = [
+		{ id: "first", title: "Check tests", status: "pending" },
+		{ id: "second", title: "Review output", status: "blocked" },
+	];
+	let taskRows = rows;
+	let releaseRead: (() => void) | undefined;
+	let delayRead = false;
+	const { events, receive } = await setup({
+		nativeSessionId: "native-id",
+		readTodos: async () => {
+			const snapshot = taskRows;
+			if (delayRead) {
+				delayRead = false;
+				await new Promise<void>((resolve) => {
+					releaseRead = resolve;
+				});
+			}
+			return { rows: snapshot };
+		},
+	});
+	const snapshots = () =>
+		events.flatMap((event) =>
+			event.type === "timeline.item" && event.item.type === "todo"
+				? [event.item]
+				: [],
+		);
+	const change = () =>
+		receive({ type: "session.todos_changed", data: {} } as SessionEvent);
+	assert.deepEqual(
+		snapshots().map(({ items }) => items),
+		[
+			[
+				{
+					id: "first",
+					text: "Check tests",
+					status: "pending",
+					completed: false,
+				},
+				{
+					id: "second",
+					text: "Review output (blocked)",
+					status: "pending",
+					completed: false,
+				},
+			],
+		],
+	);
+
+	delayRead = true;
+	taskRows = [{ ...rows[0], status: "in_progress" }, rows[1]];
+	change();
+	await setImmediate();
+	assert.ok(releaseRead);
+	taskRows = [{ ...rows[0], status: "done" }, rows[1]];
+	change();
+	change();
+	releaseRead();
+	await setImmediate();
+	assert.deepEqual(
+		snapshots().map(({ items }) => items[0]?.status),
+		["pending", "in_progress", "completed"],
+	);
+	assert.equal(snapshots().at(-1)?.items[0]?.completed, true);
+	assert.equal(new Set(snapshots().map(({ id }) => id)).size, 1);
+
+	change();
+	await setImmediate();
+	assert.equal(snapshots().length, 3);
+	taskRows = [];
+	change();
+	await setImmediate();
+	assert.deepEqual(snapshots().at(-1)?.items, []);
 });
 
 test("scheduled prompts retain the runtime and open a Paseo turn when they fire", async () => {
