@@ -29,6 +29,7 @@ async function setup({
 	finalizeObjective = async () => ({ success: true }),
 	listSchedules = async () => ({ entries: [] }),
 	readTodos = async () => ({ rows: [] }),
+	loginMcp = async () => ({}),
 	config,
 	permissionCapabilities = { assistedApproval: true, bypassPermissions: true },
 }: {
@@ -47,6 +48,7 @@ async function setup({
 	}) => Promise<{ success: boolean }>;
 	listSchedules?: CopilotSession["rpc"]["schedule"]["list"];
 	readTodos?: CopilotSession["rpc"]["plan"]["readSqlTodos"];
+	loginMcp?: CopilotSession["rpc"]["mcp"]["oauth"]["login"];
 	config?: Partial<OpenConfig>;
 	permissionCapabilities?: Awaited<
 		ReturnType<CopilotSession["rpc"]["permissions"]["getCapabilities"]>
@@ -72,6 +74,7 @@ async function setup({
 			},
 			schedule: { list: listSchedules },
 			plan: { readSqlTodos: readTodos },
+			mcp: { oauth: { login: loginMcp } },
 			tasks: { list: async () => ({ tasks: [] }) },
 			model: {
 				getCurrent: async () => ({
@@ -592,6 +595,59 @@ test("lists and runs Copilot inspection commands without submitting a model prom
 		/Usage: \/mcp/,
 	);
 	assert.deepEqual(calls, ["mcp list"]);
+});
+
+test("starts MCP OAuth without submitting a model prompt and reports reconnection", async () => {
+	const url = "https://auth.example.test/authorize?state=sample";
+	const { bridge, events, sent, receive } = await setup({
+		readCommands: async () => ({
+			commands: [
+				{
+					name: "mcp",
+					description: "Manage MCP servers",
+					kind: "builtin",
+					allowDuringAgentExecution: false,
+				},
+			],
+		}),
+		loginMcp: async ({ serverName }) => {
+			assert.equal(serverName, "example");
+			return { authorizationUrl: url };
+		},
+	});
+	await bridge.prompt({
+		clientMessageId: "auth",
+		delivery: "auto",
+		input: { type: "command", name: "mcp", arguments: "auth example" },
+	});
+	assert.deepEqual(sent, []);
+	assert.ok(
+		events.some(
+			(event) =>
+				event.type === "timeline.item" &&
+				event.item.type === "assistant_message" &&
+				event.item.text.includes(`(<${url}>)`),
+		),
+	);
+	assert.equal(await bridge.canStopRuntime(), false);
+	receive({
+		type: "session.mcp_server_status_changed",
+		data: { serverName: "example", status: "needs-auth" },
+	} as SessionEvent);
+	assert.equal(await bridge.canStopRuntime(), false);
+	receive({
+		type: "session.mcp_server_status_changed",
+		data: { serverName: "example", status: "connected" },
+	} as SessionEvent);
+	assert.ok(
+		events.some(
+			(event) =>
+				event.type === "timeline.item" &&
+				event.item.type === "notification" &&
+				event.item.message === "Copilot authenticated MCP server example.",
+		),
+	);
+	assert.equal(await bridge.canStopRuntime(), true);
 });
 
 test("goal alias submits the objective once and finalizes the SDK reservation", async () => {

@@ -81,10 +81,10 @@ const COMMAND_RULES = new Map<string, CommandRule>([
 	[
 		"mcp",
 		{
-			hint: "[list|show [server]|enable <server>|disable <server>|reload]",
+			hint: "[list|show [server]|enable <server>|disable <server>|reload|auth <server>]",
 			defaultArgs: "list",
 			validate: (args) =>
-				/^(?:list|reload|show(?:\s+\S+)?|(?:enable|disable)\s+\S+)$/u.test(
+				/^(?:list|reload|show(?:\s+\S+)?|(?:enable|disable|auth)\s+\S+)$/u.test(
 					args,
 				),
 		},
@@ -175,6 +175,7 @@ export class CopilotSessionBridge {
 	private todoSnapshot?: string;
 	private todoRefreshPending = false;
 	private todoRefresh?: Promise<void>;
+	private readonly mcpSignIns = new Map<string, number>();
 
 	constructor(
 		private readonly input: OpenSession,
@@ -682,6 +683,8 @@ export class CopilotSessionBridge {
 			this.permissions.size
 		)
 			return false;
+		if ([...this.mcpSignIns.values()].some((expires) => expires > Date.now()))
+			return false;
 		const { rpc } = this.requireSession();
 		const [{ tasks }, queue, schedules] = await Promise.all([
 			rpc.tasks.list(),
@@ -977,6 +980,10 @@ export class CopilotSessionBridge {
 					? `Usage: /${input.name} ${rule.hint}`
 					: `Usage: /${input.name}`,
 			);
+		if (name === "mcp" && args?.startsWith("auth")) {
+			await this.authenticateMcpServer(args.slice("auth".length).trim());
+			return;
+		}
 		let result =
 			name === "mcp" && args === "reload"
 				? await session.rpc.customizations
@@ -1130,6 +1137,46 @@ export class CopilotSessionBridge {
 		});
 	}
 
+	private async authenticateMcpServer(serverName: string) {
+		if (this.mcpSignIns.get(serverName) === Infinity)
+			throw new Error(`Copilot is already starting sign-in for ${serverName}.`);
+		this.mcpSignIns.set(serverName, Infinity);
+		try {
+			const { authorizationUrl } =
+				await this.requireSession().rpc.mcp.oauth.login({
+					serverName,
+					clientName: "Paseo",
+					callbackSuccessMessage: "You can return to Paseo.",
+				});
+			if (this.closing) return;
+			if (!authorizationUrl) {
+				this.commandNotice(`Copilot authenticated MCP server ${serverName}.`);
+				return;
+			}
+			const url = new URL(authorizationUrl);
+			if (
+				!["https:", "http:"].includes(url.protocol) ||
+				url.username ||
+				url.password
+			)
+				throw new Error("Copilot returned an invalid MCP sign-in URL.");
+			// Keep the runtime available while its loopback listener waits for the browser.
+			this.mcpSignIns.set(serverName, Date.now() + 10 * 60_000);
+			this.emit({
+				type: "timeline.item",
+				sessionId: this.input.sessionId,
+				item: {
+					type: "assistant_message",
+					id: randomUUID(),
+					text: `[Open MCP sign-in](<${url.href}>) in a browser on the Paseo daemon host. Return to this chat after signing in.`,
+				},
+			});
+		} finally {
+			if (this.mcpSignIns.get(serverName) === Infinity)
+				this.mcpSignIns.delete(serverName);
+		}
+	}
+
 	private async publishConfig() {
 		const config = await readConfig(
 			this.requireSession(),
@@ -1276,6 +1323,28 @@ export class CopilotSessionBridge {
 
 	private handleEvent(event: SessionEvent, replay = false) {
 		switch (event.type) {
+			case "session.mcp_server_status_changed": {
+				if (replay || this.closing) break;
+				const { serverName, status } = event.data;
+				const expires = this.mcpSignIns.get(serverName);
+				if (
+					expires === undefined ||
+					expires === Infinity ||
+					status === "pending" ||
+					// Copilot may report needs-auth while reconnecting after the callback.
+					status === "needs-auth"
+				)
+					break;
+				this.mcpSignIns.delete(serverName);
+				if (expires > Date.now()) {
+					this.commandNotice(
+						status === "connected"
+							? `Copilot authenticated MCP server ${serverName}.`
+							: `MCP server ${serverName} reported ${status}. Check /mcp show ${serverName}.`,
+					);
+				}
+				break;
+			}
 			case "session.todos_changed":
 				if (!replay && !this.closing) void this.refreshTodos();
 				break;
