@@ -26,6 +26,7 @@ async function setup({
 	submit = async () => "message-id",
 	clearQueue = async () => {},
 	contextTier,
+	switchModel,
 	finalizeObjective = async () => ({ success: true }),
 	listSchedules = async () => ({ entries: [] }),
 	readTodos = async () => ({ rows: [] }),
@@ -43,6 +44,7 @@ async function setup({
 	submit?: () => Promise<string>;
 	clearQueue?: () => Promise<void>;
 	contextTier?: "default" | "long_context";
+	switchModel?: CopilotSession["rpc"]["model"]["switchTo"];
 	finalizeObjective?: (input: {
 		effect: unknown;
 		outcome: "applied" | "cancelled";
@@ -60,7 +62,7 @@ async function setup({
 	const sent: MessageOptions[] = [];
 	const opened: CreateSessionOptions[] = [];
 	let receive = (_event: SessionEvent) => {};
-	let activeTier = "default";
+	let activeTier: "default" | "long_context" | undefined = "default";
 	let execution: Awaited<ReturnType<CopilotSession["rpc"]["mode"]["get"]>> =
 		"interactive";
 	let approval: NonNullable<
@@ -95,9 +97,12 @@ async function setup({
 						},
 					],
 				}),
-				switchTo: async (request: { contextTier: string }) => {
+				switchTo: async (
+					request: Parameters<CopilotSession["rpc"]["model"]["switchTo"]>[0],
+				) => {
+					if (switchModel) return switchModel(request);
 					activeTier = request.contextTier;
-					return { status: "applied", modelState: { contextTier: activeTier } };
+					return { status: "applied" };
 				},
 			},
 			mode: {
@@ -232,6 +237,17 @@ test("publishes the model's context tiers and applies saved and live choices", a
 	);
 	await bridge.configure({ providerOptions: { contextTier: null } });
 	assert.equal(configs().at(-1)?.providerOptions?.contextTier, "default");
+});
+
+test("rejects a context switch if Copilot leaves the live tier unchanged", async () => {
+	const { bridge } = await setup({
+		contextTier: "default",
+		switchModel: async () => ({ status: "applied" }),
+	});
+	await assert.rejects(
+		bridge.configure({ providerOptions: { contextTier: "long_context" } }),
+		/Copilot could not apply the context tier/,
+	);
 });
 
 test("changes approvals and execution independently and reports native state", async () => {

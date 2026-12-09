@@ -632,13 +632,19 @@ export class CopilotSessionBridge {
 			reasoningEffort,
 		});
 		if (result.deferred) return;
-		if (
-			result.status !== "applied" ||
-			result.modelState?.contextTier !== contextTier
-		)
-			throw new Error(
-				result.message ?? "Copilot could not apply the context tier.",
-			);
+		if (result.status === undefined || result.status === "applied") {
+			const current = await session.rpc.model.getCurrent();
+			const qualifiedModel = `${current.providerId}/${current.modelId}`;
+			const currentModel = this.models.some(({ id }) => id === qualifiedModel)
+				? qualifiedModel
+				: current.modelId;
+			const effectiveTier =
+				current.contextTier ?? this.contextTiers.get(modelId)?.preferred;
+			if (currentModel === modelId && effectiveTier === contextTier) return;
+		}
+		throw new Error(
+			result.message ?? "Copilot could not apply the context tier.",
+		);
 	}
 
 	async rewind(token: unknown, scope: "conversation" | "both" | "files") {
