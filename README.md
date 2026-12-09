@@ -19,6 +19,7 @@ On a host that previously used a local directory installation, remove that plugi
 ## Provider features
 
 - Stream replies, reasoning, shell output, and tool progress. Send text, files, and images, steer a running turn, and stop it from Paseo.
+- Read Copilot's successful task completion summaries directly in the chat, including after reopening a session.
 - Choose **Manual Approval**, **Assisted Approval**, or **Allow All** in Paseo's mode picker. GitHub policy determines which approval modes are available. Assisted Approval follows Copilot's recommendation when policy permits and shows a prompt for requests that still need your approval.
 - Choose **Agent**, **Plan**, or **Autopilot** in the separate **Execution** picker. Select **Allow All** with **Autopilot** when you want Copilot to keep working and approve tool requests automatically. Changing one picker preserves the other.
 - Paseo shows approval requests, plan reviews, Copilot questions, and structured MCP forms.

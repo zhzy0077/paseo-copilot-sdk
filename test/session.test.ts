@@ -30,6 +30,7 @@ async function setup({
 	listSchedules = async () => ({ entries: [] }),
 	readTodos = async () => ({ rows: [] }),
 	loginMcp = async () => ({}),
+	replay,
 	config,
 	permissionCapabilities = { assistedApproval: true, bypassPermissions: true },
 }: {
@@ -49,6 +50,7 @@ async function setup({
 	listSchedules?: CopilotSession["rpc"]["schedule"]["list"];
 	readTodos?: CopilotSession["rpc"]["plan"]["readSqlTodos"];
 	loginMcp?: CopilotSession["rpc"]["mcp"]["oauth"]["login"];
+	replay?: SessionEvent[];
 	config?: Partial<OpenConfig>;
 	permissionCapabilities?: Awaited<
 		ReturnType<CopilotSession["rpc"]["permissions"]["getCapabilities"]>
@@ -128,6 +130,7 @@ async function setup({
 			},
 		},
 		sessionId: "native-id",
+		getEvents: async () => replay ?? [],
 		on(handler: typeof receive) {
 			receive = handler;
 			return () => {};
@@ -178,7 +181,7 @@ async function setup({
 				persist: true,
 				...config,
 			},
-			history: "skip",
+			history: replay ? "replay" : "skip",
 			persistence: nativeSessionId
 				? { version: 1, data: nativeSessionId }
 				: undefined,
@@ -648,6 +651,48 @@ test("starts MCP OAuth without submitting a model prompt and reports reconnectio
 		),
 	);
 	assert.equal(await bridge.canStopRuntime(), true);
+});
+
+test("shows accepted task summaries as chat text in live and replayed sessions", async () => {
+	const completion = (
+		id: string,
+		data: Extract<SessionEvent, { type: "session.task_complete" }>["data"],
+	): SessionEvent => ({
+		type: "session.task_complete",
+		id,
+		data,
+		parentId: null,
+		timestamp: "2026-12-09T00:00:00.000Z",
+	});
+	const archived = completion("archived", {
+		success: true,
+		summary: "**Answer**",
+	});
+	const { events, receive } = await setup({
+		nativeSessionId: "native-id",
+		replay: [archived],
+	});
+	receive(completion("live", { outcome: "completed", summary: "**Done**" }));
+	receive(
+		completion("rejected", {
+			outcome: "continue",
+			success: false,
+			summary: "Keep working",
+		}),
+	);
+	receive(completion("blocked", { outcome: "blocked", summary: "Blocked" }));
+	receive(completion("empty", { success: true, summary: " " }));
+	assert.deepEqual(
+		events.flatMap((event) =>
+			event.type === "timeline.item" && event.item.type === "assistant_message"
+				? [[event.item.id, event.item.text]]
+				: [],
+		),
+		[
+			["archived", "**Answer**"],
+			["live", "**Done**"],
+		],
+	);
 });
 
 test("goal alias submits the objective once and finalizes the SDK reservation", async () => {

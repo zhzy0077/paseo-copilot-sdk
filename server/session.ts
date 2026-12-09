@@ -1416,6 +1416,22 @@ export class CopilotSessionBridge {
 					);
 				break;
 			}
+			case "session.task_complete": {
+				const { outcome, success, summary } = event.data;
+				if (
+					summary?.trim() &&
+					(outcome === undefined
+						? success === true
+						: outcome === "completed") &&
+					success !== false
+				) {
+					this.publish(
+						{ type: "assistant_message", id: event.id, text: summary },
+						event,
+					);
+				}
+				break;
+			}
 			case "assistant.reasoning_delta": {
 				const { reasoningId, deltaContent } = event.data;
 				const text = (this.texts.get(reasoningId) ?? "") + deltaContent;
