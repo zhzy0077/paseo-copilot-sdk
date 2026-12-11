@@ -170,19 +170,43 @@ export async function listModels(
 ): Promise<ProviderCatalog["models"]> {
 	if (endpoint) return [{ id: endpoint.id, label: endpoint.label }];
 	const models = await client.listModels();
+	const priceUnits = models.some(
+		(model) => !model.utility && model.billing?.tokenPrices,
+	)
+		? await client.rpc.models.listTokenPriceUnits().catch(() => undefined)
+		: undefined;
+	const creditModels = new Set(
+		priceUnits?.units
+			.filter(({ unit }) => unit === "ai_credits")
+			.map(({ modelId }) => modelId),
+	);
+	const formatPrice = new Intl.NumberFormat("en-US", {
+		maximumFractionDigits: 6,
+	});
 	return models
 		.filter((model) => !model.utility)
-		.map((model) => ({
-			id: model.id,
-			label: model.name,
-			contextWindowMaxTokens:
-				model.capabilities.limits?.max_context_window_tokens,
-			thinkingOptions: model.supportedReasoningEfforts?.map((id) => ({
-				id,
-				label: id.charAt(0).toUpperCase() + id.slice(1).replaceAll("_", " "),
-			})),
-			defaultThinkingOptionId: model.defaultReasoningEffort,
-		}));
+		.map((model) => {
+			const prices = model.billing?.tokenPrices;
+			const description =
+				creditModels.has(model.id) &&
+				prices?.batchSize === 1_000_000 &&
+				prices.inputPrice !== undefined &&
+				prices.outputPrice !== undefined
+					? `${formatPrice.format(prices.inputPrice)} in · ${formatPrice.format(prices.outputPrice)} out`
+					: undefined;
+			return {
+				id: model.id,
+				label: model.name,
+				...(description ? { description } : {}),
+				contextWindowMaxTokens:
+					model.capabilities.limits?.max_context_window_tokens,
+				thinkingOptions: model.supportedReasoningEfforts?.map((id) => ({
+					id,
+					label: id.charAt(0).toUpperCase() + id.slice(1).replaceAll("_", " "),
+				})),
+				defaultThinkingOptionId: model.defaultReasoningEffort,
+			};
+		});
 }
 
 export async function catalog(
