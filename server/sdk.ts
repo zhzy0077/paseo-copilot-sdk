@@ -7,7 +7,9 @@ import type {
 	CopilotClient,
 	CreateSessionOptions,
 } from "@microsoft/copilot-sdk";
-import { dirname, isAbsolute, resolve } from "node:path";
+import { constants } from "node:fs";
+import { access, stat } from "node:fs/promises";
+import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 type Wrap = ProviderSessionConfig["wrap"];
@@ -36,20 +38,35 @@ async function packagedRuntime(location: URL) {
 	return artifacts.ensureRuntimeBundle(versions.COPILOT_CLI_VERSION);
 }
 
-async function wrappedRuntime(
-	node: string,
-	runtime: string,
-	launch: ProviderLaunch,
-	wrap: NonNullable<Wrap>,
-) {
-	const launcher = await queryLauncher(launch, "--launcher-location");
-	if (!isAbsolute(launcher) || !isAbsolute(wrap[0])) {
-		throw new Error("Copilot and its launch wrapper must have absolute paths.");
+async function findCopilot(environment: ProviderLaunch["env"]) {
+	const windows = process.platform === "win32";
+	const env = windows
+		? Object.fromEntries(
+				Object.entries(environment).map(([key, value]) => [
+					key.toUpperCase(),
+					value,
+				]),
+			)
+		: environment;
+	if (env.COPILOT_CLI_PATH) return env.COPILOT_CLI_PATH;
+
+	const extensions = windows
+		? (env.PATHEXT || ".EXE;.COM;.BAT;.CMD").split(delimiter)
+		: [""];
+	for (const entry of (env.PATH ?? "").split(delimiter)) {
+		const directory = windows ? entry.replace(/^"(.*)"$/, "$1") : entry;
+		if (!isAbsolute(directory)) continue;
+		for (const extension of extensions) {
+			const executable = join(directory, `copilot${extension}`);
+			try {
+				if (!(await stat(executable)).isFile()) continue;
+				if (!windows) await access(executable, constants.X_OK);
+				return executable;
+			} catch {
+				// Continue to the next PATH entry if this candidate cannot run.
+			}
+		}
 	}
-	return {
-		path: node,
-		args: [launcher, "--launch-wrapped", ...wrap, runtime],
-	};
 }
 
 export async function connectSdk(
@@ -89,6 +106,27 @@ export async function connectSdk(
 				return executable;
 			},
 		));
+	const cli = await findCopilot(environment);
+	let connection: { path?: string; args?: string[] } = { path: cli };
+	if (
+		wrap ||
+		(process.platform === "win32" && /\.(cmd|bat)$/i.test(cli ?? ""))
+	) {
+		const launcher = await queryLauncher(launch, "--launcher-location", signal);
+		const executable = cli ?? (await getRuntime());
+		if (!isAbsolute(launcher) || (wrap && !isAbsolute(wrap[0]))) {
+			throw new Error(
+				"Copilot and its launch wrapper must have absolute paths.",
+			);
+		}
+		const command = executable.endsWith(".js")
+			? [await getNode(), executable]
+			: [executable];
+		connection = {
+			path: await getNode(),
+			args: [launcher, "--launch-runtime", ...(wrap ?? []), ...command],
+		};
+	}
 	const client = new sdk.CopilotClient({
 		mode: "coding-agent",
 		extensions: extensionSupport
@@ -116,14 +154,7 @@ export async function connectSdk(
 		runtime: sdk.RuntimeConnection.forSpawnedStdio({
 			env: { ...environment },
 			workingDirectory: cwd,
-			...(wrap
-				? await wrappedRuntime(
-						await getNode(),
-						await getRuntime(),
-						launch,
-						wrap,
-					)
-				: {}),
+			...connection,
 		}),
 	});
 	return { client, sdkPath: dirname(fileURLToPath(location)) };

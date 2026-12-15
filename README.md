@@ -16,6 +16,8 @@ The daemon host needs Paseo 0.18.2 or later, Node.js 20.19+ in the 20.x series o
 
 On a host that previously used a local directory installation, remove that plugin source and any manually configured `agents.providers.copilot-sdk.command` override before switching to the Git URL.
 
+The plugin prefers the standalone `copilot` executable from absolute directories on the provider's effective `PATH`. It uses the bundled runtime when no executable is found. Set `agents.providers.copilot-sdk.env.COPILOT_CLI_PATH` to an absolute executable path to override the search. The selected launcher determines which model catalog GitHub returns.
+
 ## Provider features
 
 - Stream replies, reasoning, shell output, and tool progress. Send text, files, and images, steer a running turn, and stop it from Paseo.
@@ -50,7 +52,7 @@ Copilot discovers eligible extensions and retains its launch and environment-var
 - `/cwd` and `/cd` report the current directory. Paseo sets the working directory when the workspace opens. Copilot's sandbox command supports status, policy, enable, and disable. Use Copilot CLI on the host for the sandbox settings screen and certificate-authority management.
 - `/session` shows information, checkpoints, files, and the current plan. Manage chat history from Paseo. `/plugin list` shows installed Copilot plugins. Manage Copilot plugin installations and marketplaces from Copilot CLI.
 - Existing Paseo chats from the built-in ACP provider stay with that provider.
-- Provider settings show the installed runtime version. Update the SDK runtime through the Git-installed Paseo plugin.
+- Provider settings show the plugin's bundled SDK version. Update the bundled runtime through the Git-installed Paseo plugin, and update a standalone Copilot CLI through its own installer.
 
 ## Development
 

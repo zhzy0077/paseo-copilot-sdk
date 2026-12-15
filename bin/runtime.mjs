@@ -23,6 +23,7 @@ switch (action) {
 	case "--node-executable":
 		console.log(process.execPath);
 		break;
+	case "--launch-runtime":
 	case "--launch-wrapped": {
 		const [executable, ...argv] = args;
 		const child = crossSpawn(executable, argv, {
